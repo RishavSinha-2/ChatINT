@@ -1,12 +1,16 @@
 """Repository for app_settings, web_search_models, and persisted tab_sessions."""
 from __future__ import annotations
 
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, DecimalException, InvalidOperation
 import json
 import time
 from typing import Any, Dict, List, Optional
 
-from chatint.catalog import normalize_web_search_models
+from chatint.catalog import (
+    normalize_agent_mode,
+    normalize_thinking_level,
+    normalize_web_search_models,
+)
 from chatint.logging_setup import get_logger
 from chatint.storage.connection import open_db
 
@@ -25,14 +29,13 @@ ALLOWED_APP_SETTING_KEYS = {
     "max_chat_size_mb",
     "max_total_chats_size_mb",
 }
-_VALID_THINKING_LEVELS = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
 MAX_SETTING_VALUE_CHARS = 65_536
 _BYTES_PER_MB = Decimal(1_048_576)
 
 
 def normalize_storage_limit_mb(value: Any, setting_name: str = "storage limit") -> str:
     """
-    Normalize a storage quota setting (in MB) with no upper architectural cap.
+    Normalize a storage quota setting (in MB) with safe finite decimal bounds.
     Accepts any finite non-negative number (int/decimal string) or '0'/'unlimited'/'no limit'.
     """
     raw = "" if value is None else str(value).strip()
@@ -40,14 +43,19 @@ def normalize_storage_limit_mb(value: Any, setting_name: str = "storage limit") 
         return "0"
     try:
         dec = Decimal(raw)
-    except (InvalidOperation, ValueError) as exc:
+    except (InvalidOperation, ValueError, DecimalException) as exc:
         raise ValueError(f"Invalid value '{raw}' for {setting_name}.") from exc
     if not dec.is_finite() or dec < 0:
         raise ValueError(f"Storage limit '{setting_name}' must be 0 ('No limit') or a positive number.")
     if dec == 0:
         return "0"
-    norm = dec.normalize()
-    text = format(norm, "f")
+    if dec > Decimal("1000000000000") or dec < Decimal("1e-12"):
+        raise ValueError(f"Storage limit '{setting_name}' value '{raw}' is out of supported range.")
+    try:
+        norm = dec.normalize()
+        text = format(norm, "f")
+    except (InvalidOperation, ValueError, DecimalException) as exc:
+        raise ValueError(f"Invalid value '{raw}' for {setting_name}.") from exc
     if "." in text:
         text = text.rstrip("0").rstrip(".")
     return text or "0"
@@ -57,11 +65,24 @@ def mb_setting_to_bytes(value: Any) -> int:
     """Convert a normalized MB quota string to exact integer bytes (`0` = No limit)."""
     try:
         clean = normalize_storage_limit_mb(value)
-    except ValueError:
+    except (ValueError, DecimalException):
         return 0
     if clean == "0":
         return 0
-    return int((Decimal(clean) * _BYTES_PER_MB).to_integral_value())
+    try:
+        total = int((Decimal(clean) * _BYTES_PER_MB).to_integral_value())
+    except (InvalidOperation, ValueError, DecimalException):
+        return 0
+    return max(1, total)
+
+
+def get_app_setting(key: str, default: str = "") -> str:
+    """Fetch a single app_settings value without loading large unrelated settings like prompts."""
+    if not key:
+        return default
+    with open_db() as conn:
+        row = conn.execute("SELECT value FROM app_settings WHERE key = ?", (key,)).fetchone()
+    return row["value"] if row else default
 
 
 def get_app_settings() -> Dict[str, str]:
@@ -87,16 +108,21 @@ def save_app_settings(settings: Dict[str, Any]) -> None:
         if k == "theme":
             val = "light" if val.strip().lower() == "light" else "dark"
         elif k == "default_thinking":
-            low = val.strip().lower()
-            val = low if low in _VALID_THINKING_LEVELS else "medium"
+            val = normalize_thinking_level(val, default="medium")
         elif k == "use_gemini_web_search":
             val = "true" if val.strip().lower() in ("1", "true", "yes", "on") else "false"
         elif k == "default_agent_mode":
-            val = "auto" if val.strip().lower() == "auto" else "manual"
+            val = normalize_agent_mode(val)
         elif k in ("max_chat_size_mb", "max_total_chats_size_mb"):
             val = normalize_storage_limit_mb(val, setting_name=k)
         elif k in ("default_provider", "default_model", "default_workspace_dir"):
             val = val.strip()
+        elif k == "web_search_models":
+            try:
+                parsed_ws = json.loads(val or "[]")
+            except Exception as exc:
+                raise ValueError("Invalid JSON for web_search_models.") from exc
+            val = json.dumps(normalize_web_search_models(parsed_ws if isinstance(parsed_ws, list) else []))
         normalized_pairs.append((k, val))
 
     if not normalized_pairs:
@@ -116,8 +142,7 @@ def save_app_settings(settings: Dict[str, Any]) -> None:
 
 
 def get_web_search_models() -> List[Dict[str, Any]]:
-    settings = get_app_settings()
-    raw = settings.get("web_search_models") or "[]"
+    raw = get_app_setting("web_search_models", "[]") or "[]"
     try:
         parsed = json.loads(raw)
     except Exception as exc:

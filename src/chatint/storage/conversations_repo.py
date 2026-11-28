@@ -3,13 +3,17 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
+import os
 import re
 import sqlite3
+import sys
 import time
 from typing import Any, Dict, List, Optional
 import uuid
+import zlib
 
-from chatint.catalog import strip_model_prefix
+from chatint.catalog import normalize_agent_mode as _normalize_agent_mode, strip_model_prefix
 from chatint.logging_setup import get_logger
 from chatint.storage.connection import (
     get_conv_db_path,
@@ -19,6 +23,7 @@ from chatint.storage.connection import (
     init_conv_db,
     open_conv_db,
     open_db,
+    prune_conv_lock,
     sync_conv_meta_cursor,
     unlink_conv_db_files,
     validate_conv_id,
@@ -55,10 +60,6 @@ _ALLOWED_MSG_COLUMNS = {
 }
 
 
-def _normalize_agent_mode(mode: Any) -> str:
-    return "auto" if str(mode or "manual").strip().lower() == "auto" else "manual"
-
-
 def _parse_tool_trace(raw_json: Any) -> List[Dict[str, Any]]:
     if isinstance(raw_json, list):
         return [item for item in raw_json if isinstance(item, dict)]
@@ -91,7 +92,11 @@ def _count_messages_in_cursor(cursor: sqlite3.Cursor, conv_id: str) -> tuple[int
     row = cursor.execute(
         """
         SELECT COUNT(*) as total_cnt,
-               COALESCE(SUM(CASE WHEN role = 'assistant' AND (LENGTH(TRIM(content)) > 0 OR LENGTH(TRIM(thinking_content)) > 0) THEN 1 ELSE 0 END), 0) as asst_cnt
+               COALESCE(SUM(CASE WHEN role = 'assistant' AND (
+                   LENGTH(TRIM(content)) > 0
+                   OR LENGTH(TRIM(thinking_content)) > 0
+                   OR (LENGTH(TRIM(tool_trace_json)) > 2 AND TRIM(tool_trace_json) != '[]')
+               ) THEN 1 ELSE 0 END), 0) as asst_cnt
         FROM messages
         WHERE conversation_id = ?
         """,
@@ -324,7 +329,7 @@ def get_conversations() -> List[Dict[str, Any]]:
     ]
 
 
-def get_conversation(conv_id: str) -> Optional[Dict[str, Any]]:
+def get_conversation(conv_id: str, *, include_token_stats: bool = True) -> Optional[Dict[str, Any]]:
     if not conv_id:
         return None
     try:
@@ -348,18 +353,20 @@ def get_conversation(conv_id: str) -> Optional[Dict[str, Any]]:
                 (conv_id,),
             )
             msg_rows = ccur.fetchall()
-            ccur.execute(
-                """
-                SELECT provider_id, provider_name, model_id,
-                       prompt_tokens, completion_tokens, cached_tokens,
-                       google_search_requests, ddg_search_requests, cost_usd, created_at
-                FROM token_ledger
-                WHERE conversation_id = ?
-                ORDER BY id ASC
-                """,
-                (conv_id,),
-            )
-            ledger_rows = ccur.fetchall()
+            ledger_rows = []
+            if include_token_stats:
+                ccur.execute(
+                    """
+                    SELECT provider_id, provider_name, model_id,
+                           prompt_tokens, completion_tokens, cached_tokens,
+                           google_search_requests, ddg_search_requests, cost_usd, created_at
+                    FROM token_ledger
+                    WHERE conversation_id = ?
+                    ORDER BY id ASC
+                    """,
+                    (conv_id,),
+                )
+                ledger_rows = ccur.fetchall()
 
     size_bytes = get_conv_db_size_bytes(conv_id)
     messages = [
@@ -414,7 +421,7 @@ def get_conversation(conv_id: str) -> Optional[Dict[str, Any]]:
         "updated_at": conv_row["updated_at"],
         "messages": messages,
         "token_ledger": token_ledger,
-        "token_stats": get_token_stats(conv_id),
+        "token_stats": get_token_stats(conv_id) if include_token_stats else {},
     }
 
 
@@ -504,12 +511,13 @@ def duplicate_conversation(conv_id: str) -> Optional[Dict[str, Any]]:
                 "updated_at": now,
             }
             try:
-                init_conv_db(new_conv_id, meta=meta)
                 with open_conv_db(new_conv_id, meta=meta) as cconn:
                     ccur = cconn.cursor()
-                    for idx, m in enumerate(conv.get("messages", [])):
+                    dup_msgs = conv.get("messages", [])
+                    total_dup = len(dup_msgs)
+                    for idx, m in enumerate(dup_msgs):
                         new_msg_id = str(uuid.uuid4())
-                        msg_time = now + (idx * 0.001)
+                        msg_time = now - ((total_dup - 1 - idx) * 0.001)
                         trace_json = json.dumps(_parse_tool_trace(m.get("tool_trace")))
                         ccur.execute(
                             """
@@ -568,6 +576,27 @@ def duplicate_conversation(conv_id: str) -> Optional[Dict[str, Any]]:
     return get_conversation(new_conv_id)
 
 
+def _safe_ledger_int(val: Any) -> int:
+    if isinstance(val, bool) or val is None:
+        return 0
+    try:
+        return max(0, int(val))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _safe_ledger_float(val: Any, *, allow_none: bool = False) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None if allow_none else 0.0
+    try:
+        parsed = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return None if allow_none else 0.0
+    if not math.isfinite(parsed) or parsed < 0:
+        return None if allow_none else 0.0
+    return parsed
+
+
 def _restore_imported_ledger(
     cursor: sqlite3.Cursor,
     conv_id: str,
@@ -607,16 +636,17 @@ def _restore_imported_ledger(
             if cost_val is None and pm is not None and key not in explicit_cost_keys and (mid or r.get("prompt_tokens")):
                 if key not in assigned_cost_keys:
                     assigned_cost_keys.add(key)
-                    cost_val = float(pm.get("cost") or 0.0)
+                    cost_val = _safe_ledger_float(pm.get("cost"), allow_none=False)
                 else:
                     cost_val = 0.0
-            clean_cost = float(cost_val) if cost_val is not None else None
-            g_req = max(0, int(r.get("google_search_requests") or 0))
-            d_req = max(0, int(r.get("ddg_search_requests") or 0))
+            clean_cost = _safe_ledger_float(cost_val, allow_none=True)
+            g_req = _safe_ledger_int(r.get("google_search_requests"))
+            d_req = _safe_ledger_int(r.get("ddg_search_requests"))
             inserted_g_req += g_req
             inserted_d_req += d_req
             ts_val = r.get("created_at")
-            row_ts = float(ts_val) if isinstance(ts_val, (int, float)) and ts_val > 0 else (fallback_ts + idx * 0.0001)
+            valid_ts = _safe_ledger_float(ts_val, allow_none=True)
+            row_ts = valid_ts if (valid_ts is not None and valid_ts > 0) else (fallback_ts + idx * 0.0001)
             cursor.execute(
                 """
                 INSERT INTO token_ledger (
@@ -630,9 +660,9 @@ def _restore_imported_ledger(
                     pid,
                     pname,
                     mid,
-                    max(0, int(r.get("prompt_tokens") or 0)),
-                    max(0, int(r.get("completion_tokens") or 0)),
-                    max(0, int(r.get("cached_tokens") or 0)),
+                    _safe_ledger_int(r.get("prompt_tokens")),
+                    _safe_ledger_int(r.get("completion_tokens")),
+                    _safe_ledger_int(r.get("cached_tokens")),
                     g_req,
                     d_req,
                     clean_cost,
@@ -656,10 +686,10 @@ def _restore_imported_ledger(
                     str(pm.get("provider_id") or ""),
                     str(pm.get("provider_name") or "").strip(),
                     str(pm.get("model_id") or ""),
-                    max(0, int(pm.get("prompt_tokens") or 0)),
-                    max(0, int(pm.get("completion_tokens") or 0)),
-                    max(0, int(pm.get("cached_tokens") or 0)),
-                    float(pm.get("cost") or 0.0),
+                    _safe_ledger_int(pm.get("prompt_tokens")),
+                    _safe_ledger_int(pm.get("completion_tokens")),
+                    _safe_ledger_int(pm.get("cached_tokens")),
+                    _safe_ledger_float(pm.get("cost"), allow_none=False),
                     fallback_ts + idx * 0.0001,
                 ),
             )
@@ -667,8 +697,8 @@ def _restore_imported_ledger(
     if isinstance(token_stats, dict):
         gt = token_stats.get("grand_total") or {}
         if isinstance(gt, dict):
-            g_delta = max(0, int(gt.get("google_search_requests") or 0) - inserted_g_req)
-            d_delta = max(0, int(gt.get("ddg_search_requests") or 0) - inserted_d_req)
+            g_delta = max(0, _safe_ledger_int(gt.get("google_search_requests")) - inserted_g_req)
+            d_delta = max(0, _safe_ledger_int(gt.get("ddg_search_requests")) - inserted_d_req)
             if g_delta > 0 or d_delta > 0:
                 cursor.execute(
                     """
@@ -701,11 +731,23 @@ def import_conversation_data(
     """
     new_conv_id = str(uuid.uuid4())
     now = time.time()
-    conv_created = float(created_at) if isinstance(created_at, (int, float)) and created_at > 0 else now
-    conv_updated = float(updated_at) if isinstance(updated_at, (int, float)) and updated_at > 0 else now
+    conv_created = (
+        float(created_at)
+        if isinstance(created_at, (int, float)) and type(created_at) is not bool and created_at > 0
+        else now
+    )
+    conv_updated = (
+        float(updated_at)
+        if isinstance(updated_at, (int, float)) and type(updated_at) is not bool and updated_at > 0
+        else now
+    )
     clean_ws = str(workspace_dir or "").strip()
     clean_mode = _normalize_agent_mode(agent_mode)
-    clamped_ctx = max(1, min(500, int(max_context or 30)))
+    try:
+        raw_ctx = int(30 if max_context is None else max_context)
+    except (TypeError, ValueError):
+        raw_ctx = 30
+    clamped_ctx = max(1, min(500, raw_ctx))
     auto_named_val = 1 if (is_auto_named is None or is_auto_named) else 0
 
     with get_conv_lock(new_conv_id):
@@ -726,25 +768,28 @@ def import_conversation_data(
                 "updated_at": conv_updated,
             }
             try:
-                init_conv_db(new_conv_id, meta=meta)
                 with open_conv_db(new_conv_id, meta=meta) as cconn:
                     ccur = cconn.cursor()
                     if messages:
-                        for idx, m in enumerate(messages):
+                        total_imp = len(messages)
+                        base_imp_ts = min(conv_created, now) - ((total_imp - 1) * 0.001)
+                        prev_msg_ts = base_imp_ts - 0.001
+                        for m in messages:
                             new_msg_id = str(uuid.uuid4())
                             raw_role = str(m.get("role", "user") or "user").strip().lower()
                             role = raw_role if raw_role in ("user", "assistant", "system") else "user"
                             raw_ts = m.get("created_at")
-                            msg_time = (
-                                float(raw_ts)
-                                if isinstance(raw_ts, (int, float)) and raw_ts > 0
-                                else (now + idx * 0.001)
-                            )
-                            p_tok = max(0, int(m.get("prompt_tokens") or 0))
-                            c_tok = max(0, int(m.get("completion_tokens") or 0))
-                            cache_tok = max(0, int(m.get("cached_tokens") or 0))
-                            dur_ms = max(0, int(m.get("duration_ms") or 0))
-                            wrk_ms = max(0, int(m.get("worked_ms") or 0))
+                            valid_msg_ts = _safe_ledger_float(raw_ts, allow_none=True)
+                            if valid_msg_ts is not None and valid_msg_ts > 0:
+                                msg_time = valid_msg_ts
+                            else:
+                                msg_time = prev_msg_ts + 0.001
+                            prev_msg_ts = msg_time
+                            p_tok = _safe_ledger_int(m.get("prompt_tokens"))
+                            c_tok = _safe_ledger_int(m.get("completion_tokens"))
+                            cache_tok = _safe_ledger_int(m.get("cached_tokens"))
+                            dur_ms = _safe_ledger_int(m.get("duration_ms"))
+                            wrk_ms = _safe_ledger_int(m.get("worked_ms"))
                             trace_json = json.dumps(_parse_tool_trace(m.get("tool_trace")))
                             ccur.execute(
                                 """
@@ -845,7 +890,9 @@ def delete_conversation(conv_id: str, only_if_empty: bool = False) -> bool:
 
         if deleted:
             unlink_conv_db_files(conv_id)
-        return deleted
+    if deleted:
+        prune_conv_lock(conv_id)
+    return deleted
 
 
 def add_message(
@@ -895,6 +942,9 @@ def add_message(
 
             with open_conv_db(conversation_id, meta=conv_meta) as cconn:
                 ccur = cconn.cursor()
+                last_ts_row = ccur.execute("SELECT MAX(created_at) FROM messages WHERE conversation_id = ?", (conversation_id,)).fetchone()
+                if last_ts_row and last_ts_row[0] is not None:
+                    now = max(now, float(last_ts_row[0]) + 0.0001)
                 ccur.execute(
                     """
                     INSERT INTO messages (
@@ -1009,19 +1059,304 @@ def update_message(msg_id: str, *, conversation_id: Optional[str] = None, **kwar
                 break
 
 
-def delete_messages_from(conversation_id: str, from_msg_id: str, include_self: bool = True) -> None:
-    if not conversation_id or not from_msg_id:
-        return
+def record_file_undo_op(
+    conversation_id: str,
+    message_id: str,
+    call_id: str,
+    tool_name: str,
+    workspace_dir: str,
+    rel_path: str,
+    existed_before: bool,
+    before_raw: Optional[bytes] = None,
+    before_sha256: str = "",
+    after_sha256: str = "",
+    created_dirs: Optional[List[str]] = None,
+) -> bool:
+    """Persist one exact pre-mutation workspace file undo snapshot in `<conv_id>.db`."""
+    if not conversation_id or not tool_name or not workspace_dir or not rel_path:
+        return False
     try:
         validate_conv_id(conversation_id)
     except ValueError:
-        return
+        return False
+
+    blob: Optional[bytes] = None
+    is_compressed = 0
+    if existed_before:
+        raw_bytes = before_raw if before_raw is not None else b""
+        if len(raw_bytes) > 64:
+            comp = zlib.compress(raw_bytes, level=6)
+            if len(comp) < len(raw_bytes):
+                blob = comp
+                is_compressed = 1
+            else:
+                blob = raw_bytes
+        else:
+            blob = raw_bytes
+
+    now = time.time()
+    dirs_json = json.dumps(list(created_dirs or []))
+    try:
+        with get_conv_lock(conversation_id):
+            with open_db() as conn:
+                conv_row = conn.execute("SELECT * FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
+                if not conv_row:
+                    return False
+                conv_meta = _conv_meta_from_row(conv_row)
+
+            with open_conv_db(conversation_id, meta=conv_meta) as cconn:
+                ccur = cconn.cursor()
+                ccur.execute(
+                    """
+                    INSERT INTO file_undo_ops (
+                        conversation_id, message_id, call_id, tool_name,
+                        workspace_dir, rel_path, existed_before, before_bytes,
+                        is_compressed, before_sha256, after_sha256, created_dirs_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        conversation_id,
+                        str(message_id or ""),
+                        str(call_id or ""),
+                        str(tool_name),
+                        str(workspace_dir),
+                        str(rel_path),
+                        1 if existed_before else 0,
+                        blob,
+                        is_compressed,
+                        str(before_sha256 or ""),
+                        str(after_sha256 or ""),
+                        dirs_json,
+                        now,
+                    ),
+                )
+                msg_cnt, asst_cnt = _count_messages_in_cursor(ccur, conversation_id)
+                cconn.commit()
+
+            _sync_conv_index(conversation_id, msg_cnt, asst_cnt)
+        return True
+    except sqlite3.Error as exc:
+        _logger.debug("Skipped record_file_undo_op on %s: %s", conversation_id, exc)
+        return False
+
+
+def _collect_rewind_window(
+    cursor: sqlite3.Cursor,
+    conv_id: str,
+    from_msg_id: str,
+    *,
+    include_self: bool,
+) -> tuple[Optional[str], Optional[int], Optional[float], List[str], List[Dict[str, Any]]]:
+    """Find the exact message cutoff, affected message IDs, and reverse-ordered undo ops."""
+    cursor.execute(
+        "SELECT id, rowid, created_at FROM messages WHERE id = ? AND conversation_id = ?",
+        (from_msg_id, conv_id),
+    )
+    target = cursor.fetchone()
+    if not target and from_msg_id.startswith("user_temp_") and not include_self:
+        cursor.execute(
+            "SELECT id, rowid, created_at FROM messages WHERE conversation_id = ? AND role = 'user' ORDER BY rowid DESC LIMIT 1",
+            (conv_id,),
+        )
+        target = cursor.fetchone()
+
+    if not target:
+        return None, None, None, [], []
+
+    resolved_id = str(target["id"])
+    target_rowid = int(target["rowid"])
+    target_time = float(target["created_at"])
+    op_sym = ">=" if include_self else ">"
+
+    affected_rows = cursor.execute(
+        f"SELECT id FROM messages WHERE conversation_id = ? AND (created_at > ? OR (created_at = ? AND rowid {op_sym} ?)) ORDER BY created_at ASC, rowid ASC",
+        (conv_id, target_time, target_time, target_rowid),
+    ).fetchall()
+    target_ids = [str(r["id"]) for r in affected_rows]
+
+    ops: List[Dict[str, Any]] = []
+    if target_ids:
+        placeholders = ",".join("?" for _ in target_ids)
+        sql = (
+            f"SELECT * FROM file_undo_ops WHERE conversation_id = ? "
+            f"AND (message_id IN ({placeholders}) OR (created_at >= ? AND message_id NOT IN (SELECT id FROM messages WHERE conversation_id = ?))) "
+            f"ORDER BY id DESC"
+        )
+        raw_ops = cursor.execute(sql, (conv_id, *target_ids, target_time, conv_id)).fetchall()
+    else:
+        raw_ops = cursor.execute(
+            "SELECT * FROM file_undo_ops WHERE conversation_id = ? AND created_at >= ? AND message_id NOT IN (SELECT id FROM messages WHERE conversation_id = ?) ORDER BY id DESC",
+            (conv_id, target_time, conv_id),
+        ).fetchall()
+
+    for r in raw_ops:
+        try:
+            cdirs = json.loads(r["created_dirs_json"] or "[]")
+            if not isinstance(cdirs, list):
+                cdirs = []
+        except Exception:
+            cdirs = []
+        ops.append(
+            {
+                "id": int(r["id"]),
+                "conversation_id": r["conversation_id"],
+                "message_id": r["message_id"],
+                "call_id": r["call_id"],
+                "tool_name": r["tool_name"],
+                "workspace_dir": r["workspace_dir"],
+                "rel_path": r["rel_path"],
+                "existed_before": int(r["existed_before"] or 0),
+                "before_bytes": r["before_bytes"],
+                "is_compressed": int(r["is_compressed"] or 0),
+                "before_sha256": r["before_sha256"] or "",
+                "after_sha256": r["after_sha256"] or "",
+                "created_dirs": cdirs,
+                "created_at": float(r["created_at"] or 0.0),
+            }
+        )
+    return resolved_id, target_rowid, target_time, target_ids, ops
+
+
+def preview_message_file_reversal(
+    conversation_id: str,
+    from_msg_id: str,
+    *,
+    include_self: bool = True,
+) -> Dict[str, Any]:
+    """Inspect bottom-up reversible file changes and disk conflicts before edit/regenerate."""
+    empty = {"has_changes": False, "op_count": 0, "files": [], "deleted_message_count": 0}
+    if not conversation_id or not from_msg_id:
+        return empty
+    try:
+        validate_conv_id(conversation_id)
+    except ValueError:
+        return empty
 
     with get_conv_lock(conversation_id):
         with open_db() as conn:
             conv_row = conn.execute("SELECT * FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
             if not conv_row:
-                return
+                return empty
+            conv_meta = _conv_meta_from_row(conv_row)
+
+        if not get_conv_db_path(conversation_id).is_file():
+            return empty
+
+        with open_conv_db(conversation_id, meta=conv_meta) as cconn:
+            ccur = cconn.cursor()
+            resolved_id, _t_rowid, _t_time, target_ids, ops = _collect_rewind_window(
+                ccur, conversation_id, from_msg_id, include_self=include_self
+            )
+            if not resolved_id or not ops:
+                return {
+                    "has_changes": False,
+                    "op_count": 0,
+                    "files": [],
+                    "deleted_message_count": len(target_ids),
+                }
+
+    by_file: Dict[tuple[str, str], Dict[str, Any]] = {}
+    ordered_keys: List[tuple[str, str]] = []
+    for op in ops:
+        if sys.platform == "win32":
+            key = (os.path.normcase(op["workspace_dir"]), os.path.normcase(op["rel_path"].replace("\\", "/")))
+        else:
+            key = (op["workspace_dir"], op["rel_path"])
+        if key not in by_file:
+            ordered_keys.append(key)
+            by_file[key] = {
+                "workspace_dir": op["workspace_dir"],
+                "rel_path": op["rel_path"],
+                "latest_tool": op["tool_name"],
+                "latest_after_sha256": op["after_sha256"],
+                "earliest_existed_before": op["existed_before"],
+                "step_count": 1,
+            }
+        else:
+            entry = by_file[key]
+            entry["step_count"] += 1
+            entry["earliest_existed_before"] = op["existed_before"]
+
+    from chatint.tools.workspace_tools import compute_disk_file_state
+
+    preview_files: List[Dict[str, Any]] = []
+    for key in ordered_keys:
+        item = by_file[key]
+        disk = compute_disk_file_state(item["workspace_dir"], item["rel_path"])
+        if not item["earliest_existed_before"]:
+            if not disk["exists"] and item["latest_tool"] == "delete_file":
+                action = "Clean up empty dirs (created then deleted)"
+            else:
+                action = "Delete created file"
+        elif item["latest_tool"] == "delete_file" and not disk["exists"]:
+            action = "Recreate deleted file"
+        else:
+            action = "Restore previous contents"
+
+        conflict = False
+        conflict_reason = ""
+        expected_sha = item["latest_after_sha256"]
+        if disk["error"]:
+            conflict = True
+            conflict_reason = disk["error"]
+        elif expected_sha == "":
+            if disk["exists"]:
+                conflict = True
+                conflict_reason = "File was recreated manually on disk after AI deleted it"
+        else:
+            if not disk["exists"]:
+                conflict = True
+                conflict_reason = "File was deleted manually on disk"
+            elif disk["sha256"] != expected_sha:
+                conflict = True
+                conflict_reason = "File was modified externally since the last AI change"
+
+        preview_files.append(
+            {
+                "workspace_dir": item["workspace_dir"],
+                "rel_path": item["rel_path"],
+                "action": action,
+                "step_count": item["step_count"],
+                "conflict": conflict,
+                "conflict_reason": conflict_reason,
+            }
+        )
+
+    return {
+        "has_changes": bool(preview_files),
+        "op_count": len(ops),
+        "files": preview_files,
+        "deleted_message_count": len(target_ids),
+    }
+
+
+def rewind_conversation_to_message(
+    conversation_id: str,
+    from_msg_id: str,
+    *,
+    include_self: bool = True,
+    revert_files: bool = False,
+    update_fields: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Atomically revert file ops (optional, bottom-up), prune downstream messages, and update edited message."""
+    if not conversation_id or not from_msg_id:
+        return {"ok": False, "error": "Message ID is required.", "reverted_ops": 0, "deleted_messages": 0}
+    try:
+        validate_conv_id(conversation_id)
+    except ValueError:
+        return {"ok": False, "error": "Invalid conversation ID.", "reverted_ops": 0, "deleted_messages": 0}
+
+    if update_fields:
+        invalid_keys = [k for k in update_fields if k not in _ALLOWED_MSG_COLUMNS]
+        if invalid_keys:
+            raise ValueError(f"Unsupported message update column(s): {', '.join(invalid_keys)}")
+
+    reverted_count = 0
+    with get_conv_lock(conversation_id):
+        with open_db() as conn:
+            conv_row = conn.execute("SELECT * FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
+            if not conv_row:
+                return {"ok": False, "error": "Conversation not found", "reverted_ops": 0, "deleted_messages": 0}
             conv_meta = _conv_meta_from_row(conv_row)
 
         deleted_count = 0
@@ -1029,38 +1364,77 @@ def delete_messages_from(conversation_id: str, from_msg_id: str, include_self: b
         asst_cnt = int(conv_row["assistant_reply_count"] or 0)
         with open_conv_db(conversation_id, meta=conv_meta) as cconn:
             ccur = cconn.cursor()
-            ccur.execute(
-                "SELECT rowid, created_at FROM messages WHERE id = ? AND conversation_id = ?",
-                (from_msg_id, conversation_id),
+            resolved_id, target_rowid, target_time, target_ids, ops = _collect_rewind_window(
+                ccur, conversation_id, from_msg_id, include_self=include_self
             )
-            target = ccur.fetchone()
-            if not target and from_msg_id.startswith("user_temp_"):
-                ccur.execute(
-                    "SELECT rowid, id, created_at FROM messages WHERE conversation_id = ? AND role = 'user' ORDER BY rowid DESC LIMIT 1",
-                    (conversation_id,),
-                )
-                target = ccur.fetchone()
+            if not resolved_id or target_rowid is None or target_time is None:
+                return {"ok": False, "error": "Message not found", "reverted_ops": 0, "deleted_messages": 0}
 
-            if target:
-                target_rowid = target["rowid"]
-                target_time = target["created_at"]
-                op = ">=" if include_self else ">"
-                ccur.execute(
-                    f"DELETE FROM messages WHERE conversation_id = ? AND (created_at > ? OR (created_at = ? AND rowid {op} ?))",
-                    (conversation_id, target_time, target_time, target_rowid),
-                )
-                deleted_count = ccur.rowcount
-                msg_cnt, asst_cnt = _count_messages_in_cursor(ccur, conversation_id)
-                cconn.commit()
-                if deleted_count > 0:
-                    try:
-                        cconn.execute("PRAGMA incremental_vacuum;")
-                        cconn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-                    except sqlite3.Error:
-                        pass
+            if revert_files and ops:
+                from chatint.tools.workspace_tools import apply_workspace_undo_op
 
-        if deleted_count > 0:
+                for op in ops:
+                    ok, err = apply_workspace_undo_op(op)
+                    if not ok:
+                        msg_cnt, asst_cnt = _count_messages_in_cursor(ccur, conversation_id)
+                        _sync_conv_index(conversation_id, msg_cnt, asst_cnt)
+                        return {
+                            "ok": False,
+                            "error": err or f"Failed to revert '{op['rel_path']}'.",
+                            "reverted_ops": reverted_count,
+                            "deleted_messages": 0,
+                        }
+                    ccur.execute("DELETE FROM file_undo_ops WHERE id = ?", (op["id"],))
+                    cconn.commit()
+                    reverted_count += 1
+
+            op_sym = ">=" if include_self else ">"
+            ccur.execute(
+                f"DELETE FROM messages WHERE conversation_id = ? AND (created_at > ? OR (created_at = ? AND rowid {op_sym} ?))",
+                (conversation_id, target_time, target_time, target_rowid),
+            )
+            deleted_count = ccur.rowcount
+
+            if ops:
+                rem_ids = [op["id"] for op in ops]
+                placeholders = ",".join("?" for _ in rem_ids)
+                ccur.execute(f"DELETE FROM file_undo_ops WHERE id IN ({placeholders})", tuple(rem_ids))
+
+            if update_fields:
+                fields = [f"{k} = ?" for k in update_fields]
+                values = list(update_fields.values())
+                values.append(resolved_id)
+                ccur.execute(f"UPDATE messages SET {', '.join(fields)} WHERE id = ?", tuple(values))
+
+            msg_cnt, asst_cnt = _count_messages_in_cursor(ccur, conversation_id)
+            cconn.commit()
+            if deleted_count > 0 or reverted_count > 0:
+                try:
+                    cconn.execute("PRAGMA incremental_vacuum;")
+                    cconn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                except sqlite3.Error:
+                    pass
+
+        if deleted_count > 0 or reverted_count > 0 or update_fields:
             _sync_conv_index(conversation_id, msg_cnt, asst_cnt, updated_at=time.time())
+
+    return {
+        "ok": True,
+        "message_id": resolved_id,
+        "deleted_messages": deleted_count,
+        "reverted_ops": reverted_count,
+    }
+
+
+def delete_messages_from(conversation_id: str, from_msg_id: str, include_self: bool = True) -> None:
+    if not conversation_id or not from_msg_id:
+        return
+    rewind_conversation_to_message(
+        conversation_id,
+        from_msg_id,
+        include_self=include_self,
+        revert_files=False,
+    )
 
 
 def resolve_message_id(conv_id: str, msg_id: str) -> str:

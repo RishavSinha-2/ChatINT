@@ -27,7 +27,7 @@ from chatint.storage.secrets import (
 
 _logger = get_logger("chatint.storage.connection")
 SCHEMA_VERSION = 6
-CONV_SCHEMA_VERSION = 1
+CONV_SCHEMA_VERSION = 2
 _VALID_CONV_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 _conv_locks_guard = threading.Lock()
 _conv_locks: Dict[str, threading.RLock] = {}
@@ -69,6 +69,21 @@ def get_conv_lock(conv_id: str) -> threading.RLock:
             lock = threading.RLock()
             _conv_locks[clean] = lock
         return lock
+
+
+def prune_conv_lock(conv_id: str) -> None:
+    """Drop an idle per-conversation lock entry after deleting a conversation."""
+    try:
+        clean = validate_conv_id(conv_id)
+    except ValueError:
+        return
+    with _conv_locks_guard:
+        lock = _conv_locks.get(clean)
+        if lock is not None and lock.acquire(blocking=False):
+            try:
+                _conv_locks.pop(clean, None)
+            finally:
+                lock.release()
 
 
 def _is_live_conv_file(name: str) -> bool:
@@ -348,7 +363,7 @@ def _migration_v5(cursor: sqlite3.Cursor) -> None:
         cursor.execute("ALTER TABLE token_ledger ADD COLUMN cost_usd REAL DEFAULT NULL")
 
 
-_REQUIRED_CONV_TABLES = {"conv_meta", "messages", "token_ledger"}
+_REQUIRED_CONV_TABLES = {"conv_meta", "messages", "token_ledger", "file_undo_ops"}
 
 
 def _create_global_tables_v6(cursor: sqlite3.Cursor) -> None:
@@ -451,6 +466,27 @@ def _create_conv_schema(cursor: sqlite3.Cursor) -> None:
     )
     """)
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_conv_ledger_conv ON token_ledger(conversation_id)")
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS file_undo_ops (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        conversation_id TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        call_id TEXT NOT NULL DEFAULT '',
+        tool_name TEXT NOT NULL,
+        workspace_dir TEXT NOT NULL,
+        rel_path TEXT NOT NULL,
+        existed_before INTEGER NOT NULL,
+        before_bytes BLOB DEFAULT NULL,
+        is_compressed INTEGER NOT NULL DEFAULT 0,
+        before_sha256 TEXT NOT NULL DEFAULT '',
+        after_sha256 TEXT NOT NULL DEFAULT '',
+        created_dirs_json TEXT NOT NULL DEFAULT '[]',
+        created_at REAL NOT NULL
+    )
+    """)
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_file_undo_ops_msg ON file_undo_ops(conversation_id, message_id, id)"
+    )
 
 
 def sync_conv_meta_cursor(cursor: sqlite3.Cursor, meta: Dict[str, Any]) -> None:
@@ -533,6 +569,76 @@ def _run_conv_db_init(conv_id: str, meta: Optional[Dict[str, Any]] = None, db_pa
     return conv_db_path
 
 
+def _sync_recovered_conv_index(conv_id: str, conv_db_path: Path, db_path: Optional[Path] = None) -> None:
+    """Re-sync message_count, assistant_reply_count, and db_size_bytes in chatint.db after conv DB recovery."""
+    main_db = db_path if db_path is not None else _get_db_path()
+    if not main_db.is_file():
+        return
+    try:
+        with contextlib.closing(_connect_conv_sqlite(conv_db_path)) as cconn:
+            row = cconn.execute(
+                """
+                SELECT COUNT(*) as total_cnt,
+                       COALESCE(SUM(CASE WHEN role = 'assistant' AND (
+                           LENGTH(TRIM(content)) > 0
+                           OR LENGTH(TRIM(thinking_content)) > 0
+                           OR (LENGTH(TRIM(tool_trace_json)) > 2 AND TRIM(tool_trace_json) != '[]')
+                       ) THEN 1 ELSE 0 END), 0) as asst_cnt
+                FROM messages
+                WHERE conversation_id = ?
+                """,
+                (conv_id,),
+            ).fetchone()
+            msg_cnt = int(row["total_cnt"] or 0) if row else 0
+            asst_cnt = int(row["asst_cnt"] or 0) if row else 0
+        size_bytes = get_conv_db_size_bytes(conv_id, db_path=conv_db_path)
+        with contextlib.closing(sqlite3.connect(main_db, timeout=30.0)) as conn:
+            conn.execute("PRAGMA busy_timeout=30000;")
+            conn.execute(
+                """
+                UPDATE conversations
+                SET message_count = ?, assistant_reply_count = ?, db_size_bytes = ?
+                WHERE id = ?
+                """,
+                (msg_cnt, asst_cnt, size_bytes, conv_id),
+            )
+            conn.commit()
+    except sqlite3.Error as exc:
+        _logger.debug("Skipped recovered conv index sync for %s: %s", conv_id, exc)
+
+
+def _is_corruption_error(exc: BaseException) -> bool:
+    """Return True only when a sqlite3 error indicates on-disk corruption rather than lock/IO/constraint failures."""
+    if isinstance(exc, (sqlite3.IntegrityError, sqlite3.ProgrammingError)):
+        return False
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code in (11, 26):  # SQLITE_CORRUPT, SQLITE_NOTADB
+        return True
+    msg = str(exc).lower()
+    if any(
+        tok in msg
+        for tok in (
+            "database is locked",
+            "database table is locked",
+            "disk i/o error",
+            "database or disk is full",
+            "readonly database",
+            "unable to open database",
+            "busy",
+        )
+    ):
+        return False
+    return any(
+        tok in msg
+        for tok in (
+            "database disk image is malformed",
+            "file is not a database",
+            "file is encrypted or is not a database",
+            "malformed",
+        )
+    )
+
+
 def init_conv_db(conv_id: str, meta: Optional[Dict[str, Any]] = None, db_path: Optional[Path] = None) -> Path:
     """Initialize or recover an isolated per-conversation SQLite database."""
     validate_conv_id(conv_id)
@@ -541,14 +647,20 @@ def init_conv_db(conv_id: str, meta: Optional[Dict[str, Any]] = None, db_path: O
         try:
             return _run_conv_db_init(conv_id, meta=meta, db_path=db_path)
         except sqlite3.DatabaseError as exc:
+            if not _is_corruption_error(exc):
+                raise
             _logger.error("Conversation DB corruption detected for %s: %s", conv_id, exc)
             _handle_corrupted_database(conv_db_path, exc, try_restore=True)
             try:
-                return _run_conv_db_init(conv_id, meta=meta, db_path=db_path)
+                recovered_path = _run_conv_db_init(conv_id, meta=meta, db_path=db_path)
             except sqlite3.DatabaseError as second_exc:
+                if not _is_corruption_error(second_exc):
+                    raise
                 _logger.critical("Restored conversation DB failed for %s: %s. Reinitializing.", conv_id, second_exc)
                 _handle_corrupted_database(conv_db_path, second_exc, try_restore=False)
-                return _run_conv_db_init(conv_id, meta=meta, db_path=db_path)
+                recovered_path = _run_conv_db_init(conv_id, meta=meta, db_path=db_path)
+            _sync_recovered_conv_index(conv_id, recovered_path, db_path=db_path)
+            return recovered_path
 
 
 @contextlib.contextmanager
@@ -568,18 +680,16 @@ def open_conv_db(conv_id: str, meta: Optional[Dict[str, Any]] = None):
         }
         if not _REQUIRED_CONV_TABLES.issubset(tables):
             needs_recovery = True
-    except sqlite3.DatabaseError:
+    except sqlite3.DatabaseError as exc:
+        if not _is_corruption_error(exc):
+            conn.close()
+            raise
         needs_recovery = True
 
     if needs_recovery:
         conn.close()
         init_conv_db(conv_id, meta=meta)
         conn = _connect_conv_sqlite(conv_db_path)
-
-    try:
-        conn.execute("PRAGMA journal_mode = WAL;")
-    except sqlite3.Error:
-        pass
 
     try:
         yield conn
@@ -635,7 +745,11 @@ def _migration_v6(cursor: sqlite3.Cursor, db_path: Optional[Path] = None) -> Non
             cid = crow["id"]
             if cid not in valid_ids:
                 continue
-            target_db = get_conv_db_path(cid, db_path=base_db)
+            try:
+                target_db = get_conv_db_path(cid, db_path=base_db)
+            except ValueError as exc:
+                _logger.warning("Skipping legacy conversation with invalid id %r during v6 migration: %s", cid, exc)
+                continue
             if target_db.exists() and target_db.stat().st_size > 0:
                 conflict_dest = target_db.with_name(f"{target_db.name}.pre_v6_conflict.{conflict_ts}")
                 _logger.warning("Archiving pre-existing colliding conversation DB %s -> %s", target_db, conflict_dest)
@@ -667,6 +781,10 @@ def _migration_v6(cursor: sqlite3.Cursor, db_path: Optional[Path] = None) -> Non
             try:
                 ccur = cconn.cursor()
                 ccur.execute("PRAGMA auto_vacuum = INCREMENTAL;")
+                try:
+                    ccur.execute("PRAGMA journal_mode = WAL;")
+                except sqlite3.Error as exc:
+                    _logger.warning("Could not enable WAL mode on migrated %s: %s", target_db, exc)
                 _create_conv_schema(ccur)
                 ccur.execute(f"PRAGMA user_version = {int(CONV_SCHEMA_VERSION)}")
                 sync_conv_meta_cursor(ccur, conv_meta)
@@ -748,7 +866,15 @@ def _migration_v6(cursor: sqlite3.Cursor, db_path: Optional[Path] = None) -> Non
                 1
                 for m in msgs
                 if m["role"] == "assistant"
-                and ((m["content"] or "").strip() or (m["thinking_content"] or "").strip())
+                and (
+                    (m["content"] or "").strip()
+                    or (m["thinking_content"] or "").strip()
+                    or (
+                        "tool_trace_json" in m.keys()
+                        and len((m["tool_trace_json"] or "").strip()) > 2
+                        and (m["tool_trace_json"] or "").strip() != "[]"
+                    )
+                )
             )
             size_bytes = get_conv_db_size_bytes(cid, db_path=target_db)
             cursor.execute(
@@ -799,13 +925,21 @@ _REQUIRED_CORE_TABLES = {
 def _quarantine_file(src: Path, dest: Path) -> None:
     if not src.exists():
         return
-    try:
-        src.rename(dest)
-    except Exception:
+    last_exc: Optional[Exception] = None
+    for attempt in range(4):
         try:
-            shutil.move(str(src), str(dest))
+            src.rename(dest)
+            return
         except Exception as exc:
-            _logger.warning("Could not quarantine file %s -> %s: %s", src, dest, exc)
+            last_exc = exc
+            if attempt == 0:
+                gc.collect()
+            if attempt < 3:
+                time.sleep(0.05)
+    try:
+        shutil.move(str(src), str(dest))
+    except Exception as exc:
+        _logger.warning("Could not quarantine file %s -> %s: %s", src, dest, exc or last_exc)
 
 
 def _restore_from_backup(db_path: Path) -> bool:
@@ -841,6 +975,14 @@ def _handle_corrupted_database(db_path: Path, error: Exception, try_restore: boo
 
     ts = int(time.time())
     corrupt_dest = db_path.with_name(f"{db_path.name}.corrupted.{ts}")
+    suffix_n = 1
+    while (
+        corrupt_dest.exists()
+        or corrupt_dest.with_name(f"{corrupt_dest.name}-wal").exists()
+        or corrupt_dest.with_name(f"{corrupt_dest.name}-shm").exists()
+    ):
+        corrupt_dest = db_path.with_name(f"{db_path.name}.corrupted.{ts}.{suffix_n}")
+        suffix_n += 1
     _logger.critical("Database corruption detected at %s (%s). Quarantining to %s", db_path, error, corrupt_dest)
 
     wal = db_path.with_name(f"{db_path.name}-wal")
@@ -882,6 +1024,18 @@ def _seed_bundled_default_db(target_path: Path) -> bool:
             except Exception as exc:
                 _logger.warning("Could not copy bundled default database from %s: %s", cand, exc)
     return False
+
+
+def _alpha_suffix(index: int) -> str:
+    """Convert 0-based index into base-26 alphabetic suffix (A..Z, AA..AZ, ...)."""
+    chars: List[str] = []
+    n = index
+    while True:
+        chars.append(chr(ord("A") + (n % 26)))
+        n = n // 26 - 1
+        if n < 0:
+            break
+    return "".join(reversed(chars))
 
 
 def _run_db_init(db_path: Path) -> None:
@@ -987,6 +1141,7 @@ def _run_db_init(db_path: Path) -> None:
         cursor.execute("SELECT id, name, api_key FROM providers")
         existing_rows = cursor.fetchall()
         seen_upper_names = set()
+        claimed_raw_keys = set()
         for r in existing_rows:
             pid = r["id"]
             raw_name = r["name"] or ""
@@ -996,23 +1151,31 @@ def _run_db_init(db_path: Path) -> None:
                 clean_name = sanitize_provider_name(raw_name) or "Provider"
             base_clean = clean_name
             suffix_idx = 0
+            was_deduped = False
             while clean_name.upper() in seen_upper_names:
-                letter = chr(ord("A") + (suffix_idx % 26))
-                clean_name = f"{base_clean}{letter}"
+                clean_name = f"{base_clean}{_alpha_suffix(suffix_idx)}"
                 suffix_idx += 1
+                was_deduped = True
             seen_upper_names.add(clean_name.upper())
 
             db_key = r["api_key"] or ""
             env_k_clean = provider_env_key(clean_name)
-            env_k_raw = provider_env_key(raw_name) if raw_name != clean_name else ""
-            existing_env_val = env_map.get(env_k_clean, "") or (env_map.get(env_k_raw, "") if env_k_raw else "")
+            env_k_raw = provider_env_key(raw_name) if (raw_name != clean_name and not was_deduped) else ""
+            raw_already_claimed = bool(env_k_raw and env_k_raw in claimed_raw_keys)
+            existing_env_val = env_map.get(env_k_clean, "") or (
+                env_map.get(env_k_raw, "") if (env_k_raw and not raw_already_claimed) else ""
+            )
+            claimed_raw_keys.add(env_k_clean)
+            if env_k_raw:
+                claimed_raw_keys.add(env_k_raw)
             final_key = existing_env_val or db_key.strip() or ("ollama" if clean_name.lower() == "ollama" else "")
 
-            if raw_name != clean_name or db_key or (env_k_clean not in env_map):
+            if raw_name != clean_name or db_key or (clean_name.lower() == "ollama" and env_k_clean not in env_map):
                 env_updates.append({
                     "provider_name": clean_name,
                     "api_key": final_key if not existing_env_val else None,
-                    "old_provider_name": raw_name if raw_name != clean_name else None,
+                    "old_provider_name": raw_name if (raw_name != clean_name and not was_deduped) else None,
+                    "is_new": was_deduped,
                     "default_if_missing": "ollama" if clean_name.lower() == "ollama" else "",
                 })
 
@@ -1061,11 +1224,15 @@ def init_db() -> None:
     try:
         _run_db_init(db_path)
     except sqlite3.DatabaseError as exc:
+        if not _is_corruption_error(exc):
+            raise
         _logger.error("Database initialization failed due to corruption or database error: %s", exc)
         _handle_corrupted_database(db_path, exc, try_restore=True)
         try:
             _run_db_init(db_path)
         except sqlite3.DatabaseError as second_exc:
+            if not _is_corruption_error(second_exc):
+                raise
             _logger.critical("Restored database also failed: %s. Quarantining and starting fresh.", second_exc)
             _handle_corrupted_database(db_path, second_exc, try_restore=False)
             _run_db_init(db_path)

@@ -99,6 +99,7 @@ APP_MODE: str = _RESOLVED_PATHS["mode"]
 PROJECT_ROOT: Path = _RESOLVED_PATHS["project_root"]
 DATA_DIR: Path = _RESOLVED_PATHS["data_dir"]
 DB_PATH: Path = _RESOLVED_PATHS["db_path"]
+AGENTS_MD_PATH: Path = DATA_DIR / "AGENTS.md"
 ENV_PATH: Path = _RESOLVED_PATHS["env_path"]
 UI_DIR: Path = _RESOLVED_PATHS["ui_dir"]
 BASE_DIR: Path = _RESOLVED_PATHS["base_dir"]

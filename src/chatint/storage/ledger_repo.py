@@ -211,7 +211,8 @@ def get_token_stats(conversation_id: str) -> Dict[str, Any]:
                        SUM(CASE WHEN cost_usd IS NULL THEN cached_tokens ELSE 0 END) as live_cached,
                        COALESCE(SUM(cost_usd), 0.0) as fixed_cost
                 FROM token_ledger
-                WHERE conversation_id = ? AND (model_id != '' OR prompt_tokens > 0)
+                WHERE conversation_id = ?
+                  AND (model_id != '' OR prompt_tokens > 0 OR completion_tokens > 0 OR cached_tokens > 0 OR cost_usd IS NOT NULL)
                 GROUP BY model_id, provider_id
                 """,
                 (conversation_id,),
@@ -232,7 +233,9 @@ def get_token_stats(conversation_id: str) -> Dict[str, Any]:
                            SUM(cached_tokens) as live_cached,
                            0.0 as fixed_cost
                     FROM messages
-                    WHERE conversation_id = ? AND role = 'assistant' AND (model_id != '' OR prompt_tokens > 0)
+                    WHERE conversation_id = ?
+                      AND role = 'assistant'
+                      AND (prompt_tokens > 0 OR completion_tokens > 0 OR cached_tokens > 0)
                     GROUP BY model_id, provider_id
                     """,
                     (conversation_id,),
@@ -280,8 +283,11 @@ def get_token_stats(conversation_id: str) -> Dict[str, Any]:
                     clean_id = strip_model_prefix(mid)
                     pricing_map[(pid, mid)] = rates
                     pricing_map[(pid, clean_id)] = rates
-                    model_fallback_map[mid] = rates
-                    model_fallback_map[clean_id] = rates
+                    has_nonzero = any(rates.values())
+                    for fb_k in (mid, clean_id):
+                        prev_fb = model_fallback_map.get(fb_k)
+                        if prev_fb is None or (has_nonzero and not any(prev_fb.values())):
+                            model_fallback_map[fb_k] = rates
         except Exception as exc:
             _logger.debug("Skipping malformed models_json during pricing lookup on %s: %s", pid, exc)
 

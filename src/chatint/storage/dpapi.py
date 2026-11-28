@@ -85,23 +85,23 @@ def encrypt_secret_for_storage(plaintext: str) -> str:
         return plaintext
 
 
-def decrypt_secret_from_storage(stored: str) -> str:
-    """Decrypt a DPAPI-protected secret or return plaintext .env entries unchanged."""
+def decrypt_secret_with_status(stored: str) -> tuple[str, bool]:
+    """Decrypt a DPAPI-protected secret and indicate whether decryption succeeded."""
     if not stored or not stored.startswith(DPAPI_PREFIX):
-        return stored or ""
+        return (stored or ""), True
     if sys.platform != "win32":
         _logger.warning("Cannot decrypt DPAPI-protected secret on non-Windows platform (%s).", sys.platform)
-        return ""
+        return "", False
 
     b64_payload = stored[len(DPAPI_PREFIX) :].strip()
     if not b64_payload:
-        return ""
+        return "", False
 
     try:
         encrypted_bytes = base64.b64decode(b64_payload)
     except Exception as exc:
         _logger.warning("Invalid base64 in DPAPI secret payload: %s", exc)
-        return ""
+        return "", False
 
     try:
         crypt32 = ctypes.windll.crypt32
@@ -135,14 +135,20 @@ def decrypt_secret_from_storage(stored: str) -> str:
         )
         if not ok or not out_blob.pbData:
             _logger.warning("DPAPI CryptUnprotectData failed for stored secret (different Windows user or machine?).")
-            return ""
+            return "", False
 
         try:
             plain_bytes = ctypes.string_at(out_blob.pbData, out_blob.cbData)
         finally:
             kernel32.LocalFree(ctypes.cast(out_blob.pbData, ctypes.c_void_p))
 
-        return plain_bytes.decode("utf-8")
+        return plain_bytes.decode("utf-8"), True
     except Exception as exc:
         _logger.warning("DPAPI decryption failed: %s", exc)
-        return ""
+        return "", False
+
+
+def decrypt_secret_from_storage(stored: str) -> str:
+    """Decrypt a DPAPI-protected secret or return plaintext .env entries unchanged."""
+    plain, _ok = decrypt_secret_with_status(stored)
+    return plain
