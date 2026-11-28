@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from typing import Any, Dict, List, Optional
@@ -11,6 +12,7 @@ from chatint.client_manager import BackgroundModelSyncer, ClientManager
 from chatint.db import (
     PRIMARY_WEB_SEARCH_MODEL,
     get_api_key_from_env,
+    get_app_setting,
     get_app_settings,
     get_web_search_models,
     record_google_search_requests,
@@ -76,64 +78,6 @@ def get_web_search_system_hint() -> str:
     )
 
 
-def get_openai_tool_spec() -> Dict[str, Any]:
-    return {
-        "type": "function",
-        "function": {
-            "name": WEB_SEARCH_TOOL_NAME,
-            "description": _TOOL_DESCRIPTION,
-            "parameters": _TOOL_PARAMETERS,
-        },
-    }
-
-
-def get_openai_image_tool_spec() -> Dict[str, Any]:
-    return {
-        "type": "function",
-        "function": {
-            "name": IMAGE_SEARCH_TOOL_NAME,
-            "description": _IMAGE_TOOL_DESCRIPTION,
-            "parameters": _IMAGE_TOOL_PARAMETERS,
-        },
-    }
-
-
-def get_anthropic_tool_spec() -> Dict[str, Any]:
-    return {
-        "name": WEB_SEARCH_TOOL_NAME,
-        "description": _TOOL_DESCRIPTION,
-        "input_schema": _TOOL_PARAMETERS,
-    }
-
-
-def get_anthropic_image_tool_spec() -> Dict[str, Any]:
-    return {
-        "name": IMAGE_SEARCH_TOOL_NAME,
-        "description": _IMAGE_TOOL_DESCRIPTION,
-        "input_schema": _IMAGE_TOOL_PARAMETERS,
-    }
-
-
-def get_gemini_tool_declaration() -> Any:
-    from google.genai import types as genai_types
-
-    return genai_types.FunctionDeclaration(
-        name=WEB_SEARCH_TOOL_NAME,
-        description=_TOOL_DESCRIPTION,
-        parameters_json_schema=_TOOL_PARAMETERS,
-    )
-
-
-def get_gemini_image_tool_declaration() -> Any:
-    from google.genai import types as genai_types
-
-    return genai_types.FunctionDeclaration(
-        name=IMAGE_SEARCH_TOOL_NAME,
-        description=_IMAGE_TOOL_DESCRIPTION,
-        parameters_json_schema=_IMAGE_TOOL_PARAMETERS,
-    )
-
-
 def execute_image_search(query: str, max_results: int = 3) -> Dict[str, Any]:
     """
     Searches Wikipedia PageImages and Wikimedia Commons for verified high-resolution images.
@@ -148,90 +92,92 @@ def execute_image_search(query: str, max_results: int = 3) -> Dict[str, Any]:
     images: List[Dict[str, str]] = []
     seen_urls: set[str] = set()
 
-    # Step 1: Wikipedia PageImages (best for landmark, historical, scientific, biographical topics)
-    try:
-        import httpx
-        r = httpx.get(
-            "https://en.wikipedia.org/w/api.php",
-            params={
-                "action": "query",
-                "generator": "search",
-                "gsrsearch": clean_query,
-                "gsrlimit": max_count,
-                "prop": "pageimages",
-                "piprop": "thumbnail|original",
-                "pithumbsize": 960,
-                "format": "json",
-            },
-            headers=headers,
-            timeout=5.0,
-        )
-        if r.status_code == 200:
-            q1 = (r.json() or {}).get("query") or {}
-            pages = q1.get("pages") or {}
-            for _pid, p in sorted(pages.items(), key=lambda x: (x[1] or {}).get("index", 99)):
-                if not isinstance(p, dict):
-                    continue
-                thumb = (p.get("thumbnail") or {}).get("source") or (p.get("original") or {}).get("source")
-                title = p.get("title", clean_query)
-                if thumb and thumb not in seen_urls:
-                    seen_urls.add(thumb)
-                    images.append({
-                        "title": title,
-                        "url": thumb,
-                        "markdown": f"![{title}]({thumb})",
-                    })
-                if len(images) >= max_count:
-                    break
-    except Exception as exc:
-        _logger.debug("Wikipedia image search lookup failed for %r: %s", clean_query, exc)
+    def _safe_md_alt(text: Any) -> str:
+        return re.sub(r"[\[\]\r\n]+", " ", str(text or "")).strip() or clean_query
 
-    # Step 2: Wikimedia Commons Search (for animals, diagrams, modern objects, etc.)
-    if len(images) < max_count:
+    import httpx
+
+    with httpx.Client(headers=headers, timeout=5.0) as http_client:
+        # Step 1: Wikipedia PageImages (best for landmark, historical, scientific, biographical topics)
         try:
-            import httpx
-            r2 = httpx.get(
-                "https://commons.wikimedia.org/w/api.php",
+            r = http_client.get(
+                "https://en.wikipedia.org/w/api.php",
                 params={
                     "action": "query",
                     "generator": "search",
                     "gsrsearch": clean_query,
-                    "gsrnamespace": 6,
-                    "gsrlimit": max_count * 2,
-                    "prop": "imageinfo",
-                    "iiprop": "url",
-                    "iiurlwidth": 960,
+                    "gsrlimit": max_count,
+                    "prop": "pageimages",
+                    "piprop": "thumbnail|original",
+                    "pithumbsize": 960,
                     "format": "json",
                 },
-                headers=headers,
-                timeout=5.0,
             )
-            if r2.status_code == 200:
-                q2 = (r2.json() or {}).get("query") or {}
-                pages2 = q2.get("pages") or {}
-                for _pid, p in sorted(pages2.items(), key=lambda x: (x[1] or {}).get("index", 99)):
+            if r.status_code == 200:
+                q1 = (r.json() or {}).get("query") or {}
+                pages = q1.get("pages") or {}
+                for _pid, p in sorted(pages.items(), key=lambda x: (x[1] or {}).get("index", 99)):
                     if not isinstance(p, dict):
                         continue
-                    imageinfo = p.get("imageinfo") or [{}]
-                    info = imageinfo[0] if isinstance(imageinfo, list) and imageinfo else {}
-                    if not isinstance(info, dict):
-                        info = {}
-                    url = info.get("thumburl") or info.get("url")
-                    raw_title = p.get("title", "").replace("File:", "")
-                    if "." in raw_title:
-                        raw_title = raw_title.rsplit(".", 1)[0]
-                    title = raw_title.strip() or clean_query
-                    if url and url not in seen_urls:
-                        seen_urls.add(url)
+                    thumb = (p.get("thumbnail") or {}).get("source") or (p.get("original") or {}).get("source")
+                    title = _safe_md_alt(p.get("title", clean_query))
+                    if thumb and thumb not in seen_urls:
+                        seen_urls.add(thumb)
+                        safe_md_url = thumb.replace("(", "%28").replace(")", "%29")
                         images.append({
                             "title": title,
-                            "url": url,
-                            "markdown": f"![{title}]({url})",
+                            "url": thumb,
+                            "markdown": f"![{title}]({safe_md_url})",
                         })
                     if len(images) >= max_count:
                         break
         except Exception as exc:
-            _logger.debug("Wikimedia Commons image search lookup failed for %r: %s", clean_query, exc)
+            _logger.debug("Wikipedia image search lookup failed for %r: %s", clean_query, exc)
+
+        # Step 2: Wikimedia Commons Search (for animals, diagrams, modern objects, etc.)
+        if len(images) < max_count:
+            try:
+                r2 = http_client.get(
+                    "https://commons.wikimedia.org/w/api.php",
+                    params={
+                        "action": "query",
+                        "generator": "search",
+                        "gsrsearch": clean_query,
+                        "gsrnamespace": 6,
+                        "gsrlimit": max_count * 2,
+                        "prop": "imageinfo",
+                        "iiprop": "url",
+                        "iiurlwidth": 960,
+                        "format": "json",
+                    },
+                )
+                if r2.status_code == 200:
+                    q2 = (r2.json() or {}).get("query") or {}
+                    pages2 = q2.get("pages") or {}
+                    for _pid, p in sorted(pages2.items(), key=lambda x: (x[1] or {}).get("index", 99)):
+                        if not isinstance(p, dict):
+                            continue
+                        imageinfo = p.get("imageinfo") or [{}]
+                        info = imageinfo[0] if isinstance(imageinfo, list) and imageinfo else {}
+                        if not isinstance(info, dict):
+                            info = {}
+                        url = info.get("thumburl") or info.get("url")
+                        raw_title = str(p.get("title", "")).replace("File:", "")
+                        if "." in raw_title:
+                            raw_title = raw_title.rsplit(".", 1)[0]
+                        title = _safe_md_alt(raw_title)
+                        if url and url not in seen_urls:
+                            seen_urls.add(url)
+                            safe_md_url = url.replace("(", "%28").replace(")", "%29")
+                            images.append({
+                                "title": title,
+                                "url": url,
+                                "markdown": f"![{title}]({safe_md_url})",
+                            })
+                        if len(images) >= max_count:
+                            break
+            except Exception as exc:
+                _logger.debug("Wikimedia Commons image search lookup failed for %r: %s", clean_query, exc)
 
     return {
         "ok": len(images) > 0,
@@ -251,7 +197,7 @@ def _is_auth_exception_text(low: str) -> bool:
 
 def is_gemini_web_search_enabled() -> bool:
     """Return True only when the user explicitly opts into Gemini-grounded Google Search."""
-    return str(get_app_settings().get("use_gemini_web_search", "false")).strip().lower() == "true"
+    return str(get_app_setting("use_gemini_web_search", "false")).strip().lower() == "true"
 
 
 def is_web_search_available() -> tuple[bool, str]:
@@ -284,21 +230,21 @@ def _build_search_configs(genai_types: Any, model_id: str, search_sys_prompt: st
         system_instruction=search_sys_prompt,
         tools=[search_tool],
         temperature=0.1,
-        max_output_tokens=600,
+        max_output_tokens=1536,
         thinking_config=genai_types.ThinkingConfig(thinking_level=min_lvl) if min_lvl is not None else None,
     )
     budget_cfg = genai_types.GenerateContentConfig(
         system_instruction=search_sys_prompt,
         tools=[search_tool],
         temperature=0.1,
-        max_output_tokens=600,
+        max_output_tokens=1536,
         thinking_config=genai_types.ThinkingConfig(thinking_budget=512),
     )
     plain_cfg = genai_types.GenerateContentConfig(
         system_instruction=search_sys_prompt,
         tools=[search_tool],
         temperature=0.1,
-        max_output_tokens=600,
+        max_output_tokens=1536,
     )
     return [level_cfg, budget_cfg, plain_cfg] if is_gemini_3_or_newer(model_id) else [budget_cfg, level_cfg, plain_cfg]
 
@@ -396,7 +342,7 @@ def execute_ddg_web_search(
 
             ddg_client._get_engines = _counting_get_engines
 
-        for backend_group in ("auto", "startpage, yahoo, duckduckgo, wikipedia"):
+        for backend_group in ("startpage, yahoo, duckduckgo, wikipedia", "auto"):
             text_attempts += 1
             try:
                 candidate = ddg_client.text(
@@ -559,7 +505,8 @@ def execute_web_search(query: str, conversation_id: Optional[str] = None) -> Dic
                 except Exception as exc:
                     last_exc = exc
                     low = str(exc).lower()
-                    if _is_network_exception_text(low) or _is_auth_exception_text(low):
+                    is_transient_timeout = "timeout" in low or "timed out" in low
+                    if _is_auth_exception_text(low) or (_is_network_exception_text(low) and not is_transient_timeout):
                         auth_or_net_fatal = True
                         break
                     # Retry thinking config fallback only when the request rejected thinking settings for this model
@@ -576,12 +523,9 @@ def execute_web_search(query: str, conversation_id: Optional[str] = None) -> Dic
         err_msg = str(last_exc or "No configured web search model available on Gemini endpoint.")
         low = err_msg.lower()
         is_net = _is_network_exception_text(low)
-        is_model_missing = last_exc is None or (
-            not auth_or_net_fatal and ("not found" in low or "404" in low)
-        )
-        # Only report auth/network errors globally against the Gemini provider so model-level search misses
-        # do not poison Gemini chat sync_status or block Web Search after adding a fallback model.
-        if not is_model_missing:
+        # Only report fatal auth/connectivity errors globally so transient 429/500/timeouts or
+        # model-level search misses never poison Gemini chat models or disable Web Search.
+        if auth_or_net_fatal:
             BackgroundModelSyncer.report_runtime_error("gemini", err_msg, is_net)
         return {
             "ok": False,

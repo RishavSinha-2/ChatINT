@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from chatint.catalog import normalize_agent_mode
 from chatint.web_search_tool import (
     IMAGE_SEARCH_TOOL_NAME,
     MAX_TOOL_CALLS_PER_PROMPT,
@@ -24,11 +25,21 @@ class ToolSpec:
     name: str
     description: str
     parameters_schema: Dict[str, Any]
-    category: str  # "web" | "workspace_read" | "workspace_write"
+    category: str  # "web" | "workspace_read" | "workspace_write" | "workspace_command"
     requires_workspace: bool
     mutating: bool
     handler: Callable[..., Dict[str, Any]]
     preview_fn: Optional[Callable[[Dict[str, Any], Optional[Path]], Dict[str, Any]]] = None
+
+
+def tool_requires_approval(spec: ToolSpec, agent_mode: str) -> bool:
+    """Return True when the tool requires interactive user approval under the active Agent mode."""
+    mode = normalize_agent_mode(agent_mode)
+    if spec.category == "workspace_command":
+        return mode in ("manual", "accept-edits")
+    if spec.category == "workspace_write" or spec.mutating:
+        return mode == "manual"
+    return False
 
 
 _REGISTRY: Dict[str, ToolSpec] = {}
@@ -43,11 +54,6 @@ def register_tool(spec: ToolSpec) -> ToolSpec:
 def get_tool_spec(name: str) -> Optional[ToolSpec]:
     """Look up a registered tool by exact name."""
     return _REGISTRY.get((name or "").strip())
-
-
-def list_registered_tools() -> List[ToolSpec]:
-    """Return all registered tools in registration order."""
-    return list(_REGISTRY.values())
 
 
 def get_active_tools(
@@ -128,18 +134,26 @@ def build_tools_system_hint(
         parts.append(get_web_search_system_hint())
     if agent_enabled:
         clean_ws = (workspace_dir or "").strip()
-        mode_norm = "auto" if str(agent_mode or "").strip().lower() == "auto" else "manual"
+        mode_norm = normalize_agent_mode(agent_mode)
         if clean_ws:
-            approval_note = (
-                "Auto mode is active: read and write tools execute automatically."
-                if mode_norm == "auto"
-                else "Manual mode is active: read tools run automatically, while write/edit tools wait for user approval."
-            )
+            if mode_norm == "auto":
+                approval_note = "Auto mode is active: read, file write/delete, and run_command tools execute automatically."
+            elif mode_norm == "accept-edits":
+                approval_note = (
+                    "Accept-Edits mode is active: read and file write/edit/delete tools run automatically, "
+                    "while `run_command` waits for user approval."
+                )
+            else:
+                approval_note = (
+                    "Manual mode is active: read tools run automatically, "
+                    "while file write/edit/delete tools and `run_command` wait for user approval."
+                )
             parts.append(
                 "Agent Workspace Mode is active.\n"
-                f"Workspace root: `{clean_ws}` (use relative paths inside this folder; never escape outside it).\n"
-                "Available agent tools: `list_dir`, `read_file`, `search_files`, `write_file`, `edit_file`, `fetch_url`.\n"
-                "Always inspect files with `list_dir`, `search_files`, or `read_file` before modifying them with `edit_file` or `write_file`.\n"
+                f"Workspace root: `{clean_ws}` (keep all file operations and commands strictly inside this folder; never navigate, edit, or delete outside it).\n"
+                "Available agent tools: `list_dir`, `read_file`, `search_files`, `write_file`, `edit_file`, `delete_file`, `run_command`, `fetch_url`.\n"
+                "Always inspect files with `list_dir`, `search_files`, or `read_file` before modifying or deleting them. "
+                "Prefer `read_file`, `write_file`, `edit_file`, and `delete_file` for file operations instead of shell redirections.\n"
                 f"{approval_note}\n"
                 f"Agent step budget: up to {MAX_AGENT_CALLS_PER_PROMPT} tool calls across {MAX_AGENT_ROUNDS} rounds."
             )
