@@ -12,7 +12,6 @@ from chatint.providers.anthropic_adapter import (
 from chatint.providers.base import (
     UNIFIED_THINKING_CHAINS,
     ProviderAdapter,
-    _append_search_system_hint,
     _emit_api_error,
     _emit_chunk,
     _emit_error,
@@ -60,7 +59,6 @@ __all__ = [
     "OpenAIAdapter",
     "ProviderAdapter",
     "UNIFIED_THINKING_CHAINS",
-    "_append_search_system_hint",
     "_build_anthropic_effort_candidates",
     "_clamp_openai_effort",
     "_emit_api_error",

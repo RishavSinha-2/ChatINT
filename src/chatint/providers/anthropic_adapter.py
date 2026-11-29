@@ -106,11 +106,14 @@ class AnthropicAdapter(ProviderAdapter):
         if resp and getattr(resp, "content", None):
             text_blocks = [getattr(b, "text", "") for b in resp.content if getattr(b, "type", "") == "text"]
             usage = getattr(resp, "usage", None)
+            cache_read = getattr(usage, "cache_read_input_tokens", 0) or 0
+            cache_create = getattr(usage, "cache_creation_input_tokens", 0) or 0
+            raw_in = getattr(usage, "input_tokens", 0) or 0
             return (
                 " ".join(text_blocks),
-                getattr(usage, "input_tokens", 0) or 0,
+                raw_in + cache_read + cache_create,
                 getattr(usage, "output_tokens", 0) or 0,
-                getattr(usage, "cache_read_input_tokens", 0) or 0,
+                cache_read,
             )
         return None
 
@@ -206,6 +209,7 @@ def _stream_anthropic(
             agent_mode=agent_mode,
             system_prompt=system_prompt,
             resolve_search_fn=_resolve_search_enabled,
+            assistant_msg_id=assistant_msg_id,
         )
         turns: List[Dict[str, Any]] = list(raw_turns)
         anthropic_tools = to_anthropic_tools(active_specs)
@@ -243,14 +247,27 @@ def _stream_anthropic(
                         break
                     effort_candidates = _build_anthropic_effort_candidates(model_id, effort)
                     attempt_list: List[Dict[str, Any]] = []
-                    for cand in effort_candidates:
-                        if (
-                            anthropic_tools
-                            and tool_round < max_tool_rounds
-                            and total_executed_tool_calls < max_tool_calls
-                        ):
+                    allow_tools_this_round = bool(
+                        anthropic_tools
+                        and tool_round < max_tool_rounds
+                        and total_executed_tool_calls < max_tool_calls
+                    )
+                    has_tool_history = bool(anthropic_tools) and (tool_round > 0 or total_executed_tool_calls > 0)
+                    if allow_tools_this_round:
+                        for cand in effort_candidates:
                             attempt_list.append({**base_kwargs, **cand, "tools": anthropic_tools})
-                        attempt_list.append({**base_kwargs, **cand})
+                    elif has_tool_history:
+                        for cand in effort_candidates:
+                            attempt_list.append(
+                                {**base_kwargs, **cand, "tools": anthropic_tools, "tool_choice": {"type": "none"}}
+                            )
+                    if not has_tool_history:
+                        for cand in effort_candidates:
+                            attempt_list.append({**base_kwargs, **cand})
+                    else:
+                        # Last-resort fallback only if endpoint rejects tool_choice=none alongside history
+                        for cand in effort_candidates:
+                            attempt_list.append({**base_kwargs, **cand})
 
                     effort_succeeded = False
                     for attempt_kwargs in attempt_list:
@@ -275,7 +292,7 @@ def _stream_anthropic(
                     if effort_succeeded or abort_event.is_set():
                         break
 
-                if response_stream is None and last_api_err is not None:
+                if not abort_event.is_set() and response_stream is None and last_api_err is not None:
                     raise last_api_err
             except Exception as e:
                 stream_had_error = True
@@ -299,6 +316,9 @@ def _stream_anthropic(
                     True,
                     actual_thinking_level,
                 )
+
+            if response_stream is None or abort_event.is_set():
+                break
 
             if not has_emitted_start:
                 has_emitted_start = True
@@ -499,6 +519,13 @@ def _stream_anthropic(
                 )
             finally:
                 _record_model_ms(timing_stats, round_api_start)
+                if response_stream is not None:
+                    close_fn = getattr(response_stream, "close", None)
+                    if callable(close_fn):
+                        try:
+                            close_fn()
+                        except Exception:
+                            pass
 
             _flush_think_buffer(
                 think_buffer,
@@ -540,6 +567,8 @@ def _stream_anthropic(
                     if raw_json:
                         try:
                             parsed_input = json.loads(raw_json)
+                            if not isinstance(parsed_input, dict):
+                                parsed_input = {}
                         except Exception:
                             parsed_input = {"query": raw_json}
                     else:

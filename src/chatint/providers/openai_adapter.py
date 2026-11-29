@@ -12,7 +12,6 @@ from chatint.client_manager import ClientManager
 from chatint.logging_setup import get_logger
 from chatint.providers.base import (
     ProviderAdapter,
-    _append_search_system_hint,
     _emit_api_error,
     _emit_chunk,
     _emit_error,
@@ -32,12 +31,7 @@ from chatint.providers.base import (
     record_resolved_thinking_level,
 )
 from chatint.tools import to_openai_tools
-from chatint.web_search_tool import (
-    MAX_TOOL_CALLS_PER_PROMPT,
-    MAX_TOOL_ROUNDS,
-    get_openai_image_tool_spec,
-    get_openai_tool_spec,
-)
+from chatint.web_search_tool import MAX_TOOL_CALLS_PER_PROMPT, MAX_TOOL_ROUNDS
 
 _logger = get_logger("chatint.providers.openai")
 
@@ -99,7 +93,7 @@ class OpenAIAdapter(ProviderAdapter):
             {"role": "user", "content": user_snippet},
         ]
         resp = None
-        for tok_kw in ({"max_completion_tokens": 60}, {"max_tokens": 40}):
+        for idx, tok_kw in enumerate(({"max_completion_tokens": 60}, {"max_tokens": 40})):
             try:
                 resp = client.chat.completions.create(
                     model=model_id,
@@ -108,8 +102,10 @@ class OpenAIAdapter(ProviderAdapter):
                     **tok_kw,
                 )
                 break
-            except Exception:
+            except Exception as exc:
                 resp = None
+                if idx == 0 and not _is_openai_retryable_param_error(exc):
+                    break
 
         if resp and getattr(resp, "choices", None) and resp.choices[0].message:
             raw_text = (resp.choices[0].message.content or "").strip()
@@ -119,7 +115,7 @@ class OpenAIAdapter(ProviderAdapter):
                 raw_text,
                 getattr(usage, "prompt_tokens", 0) or 0,
                 getattr(usage, "completion_tokens", 0) or 0,
-                getattr(details, "cached_tokens", 0) if details else 0,
+                getattr(details, "cached_tokens", 0) or 0 if details else 0,
             )
         return None
 
@@ -217,6 +213,7 @@ def _stream_openai(
             agent_mode=agent_mode,
             system_prompt=system_prompt,
             resolve_search_fn=_resolve_search_enabled,
+            assistant_msg_id=assistant_msg_id,
         )
         normalized_messages: List[Dict[str, Any]] = (
             [{"role": "system", "content": system_prompt}] if system_prompt else []
@@ -241,6 +238,7 @@ def _stream_openai(
                 else []
             )
             response_stream = None
+            raw_stream_handle: Any = None
             last_api_err = None
             round_api_start: Optional[float] = None
 
@@ -254,26 +252,42 @@ def _stream_openai(
             else:
                 effort_chain = [None if actual_thinking_level == "none" else actual_thinking_level]
 
+            def _close_raw_stream(stream_obj: Any) -> None:
+                close_fn = getattr(stream_obj, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+
             def _peek_and_wrap(raw_stream: Any):
                 stream_iter = iter(raw_stream)
                 try:
                     first_chunk = next(stream_iter)
                     return itertools.chain([first_chunk], stream_iter)
                 except StopIteration:
+                    _close_raw_stream(raw_stream)
                     return iter([])
+                except Exception:
+                    _close_raw_stream(raw_stream)
+                    raise
 
             def _try_openai_create(
                 eff_val: Optional[str],
                 use_tools: bool,
                 active_tools: Optional[List[Dict[str, Any]]] = None,
+                *,
+                allow_so: Optional[bool] = None,
+                clear_cache_on_fail: bool = True,
             ):
-                nonlocal include_stream_options, actual_thinking_level, last_api_err, round_api_start
+                nonlocal include_stream_options, actual_thinking_level, last_api_err, round_api_start, raw_stream_handle
+                use_so = include_stream_options if allow_so is None else allow_so
                 kw: Dict[str, Any] = {
                     "model": model_id,
                     "messages": normalized_messages,
                     "stream": True,
                 }
-                if include_stream_options:
+                if use_so:
                     kw["stream_options"] = {"include_usage": True}
                 if eff_val is not None:
                     kw["reasoning_effort"] = eff_val
@@ -285,7 +299,10 @@ def _stream_openai(
                     attempt_start = time.perf_counter()
                     raw_stream = client.chat.completions.create(**kw)
                     wrapped_stream = _peek_and_wrap(raw_stream)
+                    raw_stream_handle = raw_stream
                     round_api_start = attempt_start
+                    if not use_so:
+                        include_stream_options = False
                     actual_thinking_level = eff_val if eff_val is not None else "none"
                     record_resolved_thinking_level(provider_id, model_id, thinking_level, actual_thinking_level)
                     last_api_err = None
@@ -295,13 +312,12 @@ def _stream_openai(
                         raise
                     last_api_err = api_err
                     err_low = str(api_err).lower()
-                    should_retry_no_so = include_stream_options and (
+                    should_retry_no_so = use_so and (
                         "stream_options" in err_low
                         or "include_usage" in err_low
                         or "extra" in err_low
                         or "unknown" in err_low
                         or "unrecognized" in err_low
-                        or (eff_val is None and not (use_tools and active_tools))
                     )
                     if should_retry_no_so:
                         kw_no_so = dict(kw)
@@ -310,6 +326,7 @@ def _stream_openai(
                             attempt_start = time.perf_counter()
                             raw_stream = client.chat.completions.create(**kw_no_so)
                             wrapped_stream = _peek_and_wrap(raw_stream)
+                            raw_stream_handle = raw_stream
                             round_api_start = attempt_start
                             include_stream_options = False
                             actual_thinking_level = eff_val if eff_val is not None else "none"
@@ -321,7 +338,7 @@ def _stream_openai(
                                 raise
                             last_api_err = retry_err
                     # Only clear cached thinking level if the attempt without tools also failed
-                    if not (use_tools and active_tools):
+                    if clear_cache_on_fail and not (use_tools and active_tools):
                         clear_resolved_thinking_cache(provider_id, model_id, thinking_level)
                     return None
 
@@ -333,17 +350,35 @@ def _stream_openai(
                         response_stream = _try_openai_create(effort, True, round_tools)
                         if response_stream is not None or abort_event.is_set():
                             break
-                        # Test same effort WITHOUT tools before downgrading effort so tool-unsupported 400s
-                        # never poison resolved_thinking to 'none'!
-                        response_stream = _try_openai_create(effort, False, None)
-                        if response_stream is not None:
+                        # Test same effort WITHOUT tools before downgrading effort or stripping stream_options
+                        response_stream = _try_openai_create(
+                            effort, False, None, clear_cache_on_fail=not include_stream_options
+                        )
+                        if response_stream is not None or abort_event.is_set():
                             break
+                        if include_stream_options:
+                            response_stream = _try_openai_create(effort, True, round_tools, allow_so=False)
+                            if response_stream is not None or abort_event.is_set():
+                                break
+                            response_stream = _try_openai_create(
+                                effort, False, None, allow_so=False, clear_cache_on_fail=True
+                            )
+                            if response_stream is not None:
+                                break
                     else:
-                        response_stream = _try_openai_create(effort, False, None)
-                        if response_stream is not None:
+                        response_stream = _try_openai_create(
+                            effort, False, None, clear_cache_on_fail=not include_stream_options
+                        )
+                        if response_stream is not None or abort_event.is_set():
                             break
+                        if include_stream_options:
+                            response_stream = _try_openai_create(
+                                effort, False, None, allow_so=False, clear_cache_on_fail=True
+                            )
+                            if response_stream is not None:
+                                break
 
-                if response_stream is None and last_api_err is not None:
+                if not abort_event.is_set() and response_stream is None and last_api_err is not None:
                     raise last_api_err
             except Exception as e:
                 stream_had_error = True
@@ -367,6 +402,9 @@ def _stream_openai(
                     True,
                     actual_thinking_level,
                 )
+
+            if response_stream is None or abort_event.is_set():
+                break
 
             if not has_emitted_start:
                 has_emitted_start = True
@@ -458,16 +496,34 @@ def _stream_openai(
                         )
 
                     for tc in getattr(delta, "tool_calls", None) or []:
-                        tc_idx = getattr(tc, "index", 0) or 0
+                        raw_idx = getattr(tc, "index", None)
+                        tc_id = getattr(tc, "id", None)
+                        if raw_idx is None:
+                            matched_idx = None
+                            if tc_id:
+                                for existing_idx, existing_entry in tool_calls_acc.items():
+                                    if existing_entry.get("id") == tc_id:
+                                        matched_idx = existing_idx
+                                        break
+                            if matched_idx is not None:
+                                tc_idx = matched_idx
+                            elif tc_id or not tool_calls_acc:
+                                tc_idx = max(tool_calls_acc.keys(), default=-1) + 1
+                            else:
+                                tc_idx = max(tool_calls_acc.keys(), default=0)
+                        else:
+                            tc_idx = int(raw_idx)
                         entry = tool_calls_acc.setdefault(tc_idx, {"id": "", "name": "", "arguments": ""})
-                        if getattr(tc, "id", None):
-                            entry["id"] = tc.id
+                        if tc_id:
+                            entry["id"] = tc_id
                         fn = getattr(tc, "function", None)
                         if fn:
-                            if getattr(fn, "name", None):
-                                entry["name"] += fn.name
-                            if getattr(fn, "arguments", None):
-                                entry["arguments"] += fn.arguments
+                            fn_name = getattr(fn, "name", None)
+                            if isinstance(fn_name, str) and fn_name:
+                                entry["name"] += fn_name
+                            fn_args = getattr(fn, "arguments", None)
+                            if isinstance(fn_args, str) and fn_args:
+                                entry["arguments"] += fn_args
 
             except Exception as e:
                 stream_had_error = True
@@ -497,6 +553,9 @@ def _stream_openai(
                 )
             finally:
                 _record_model_ms(timing_stats, round_api_start)
+                if raw_stream_handle is not None:
+                    _close_raw_stream(raw_stream_handle)
+                    raw_stream_handle = None
 
             _flush_think_buffer(
                 think_buffer,

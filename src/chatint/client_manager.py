@@ -18,6 +18,7 @@ from chatint.catalog import (
 )
 from chatint.db import (
     get_api_key_from_env,
+    get_provider_record,
     get_providers,
     get_web_search_models,
     is_saved_secret_non_placeholder,
@@ -44,13 +45,11 @@ def normalize_endpoint_origin(url: Optional[str], provider_id: str = "") -> tupl
     if not raw:
         raw = _DEFAULT_PROVIDER_URLS.get((provider_id or "").strip().lower(), "https://api.openai.com/v1")
     if "://" not in raw:
-        lowered = raw.lower()
-        default_scheme = (
-            "http"
-            if lowered.startswith(("localhost", "127.0.0.1", "[::1]"))
-            else "https"
-        )
-        raw = f"{default_scheme}://{raw}"
+        default_scheme = "http" if is_loopback_endpoint(raw) else "https"
+        if raw.startswith("[") or raw.count(":") < 2:
+            raw = f"{default_scheme}://{raw}"
+        else:
+            raw = f"{default_scheme}://[{raw}]"
     parsed = urllib.parse.urlparse(raw)
     scheme = (parsed.scheme or "https").lower()
     host = (parsed.hostname or "").lower()
@@ -92,22 +91,38 @@ def is_loopback_endpoint(url: Optional[str]) -> bool:
         return False
 
 
+def _normalize_base_url(url: Optional[str]) -> str:
+    """Ensure scheme-less provider URLs get http:// for loopback endpoints and https:// otherwise."""
+    raw = (url or "").strip()
+    if not raw or "://" in raw:
+        return raw
+    if is_loopback_endpoint(raw):
+        if raw.startswith("["):
+            return f"http://{raw}"
+        if raw.count(":") >= 2:
+            return f"http://[{raw}]"
+        return f"http://{raw}"
+    return f"https://{raw}"
+
+
 def _is_network_available(base_urls: Optional[Iterable[str]] = None) -> bool:
     """Fast check whether local/proxy/internet connectivity is available without leaking sockets."""
-    for raw_url in base_urls or ():
-        url = (raw_url or "").strip()
-        if not url:
-            continue
+    urls = [(u or "").strip() for u in (base_urls or ()) if (u or "").strip()]
+    all_loopback = bool(urls) and all(is_loopback_endpoint(u) for u in urls)
+    for url in urls:
         try:
-            parsed = urllib.parse.urlparse(url if "://" in url else f"https://{url}")
+            parsed = urllib.parse.urlparse(_normalize_base_url(url))
             host = parsed.hostname
             if not host:
                 continue
             port = parsed.port or (443 if parsed.scheme == "https" else 80)
             with socket.create_connection((host, port), timeout=1.5):
                 return True
-        except OSError:
+        except (OSError, ValueError):
             pass
+
+    if all_loopback:
+        return False
 
     for proxy_var in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
         proxy_val = (os.environ.get(proxy_var) or "").strip()
@@ -118,7 +133,7 @@ def _is_network_available(base_urls: Optional[Iterable[str]] = None) -> bool:
             if parsed.hostname and parsed.port:
                 with socket.create_connection((parsed.hostname, parsed.port), timeout=1.5):
                     return True
-        except OSError:
+        except (OSError, ValueError):
             pass
 
     try:
@@ -187,11 +202,7 @@ class ClientManager:
 
     @classmethod
     def get_provider(cls, provider_id: str) -> Optional[Dict[str, Any]]:
-        providers = get_providers()
-        for p in providers:
-            if p["id"] == provider_id:
-                return p
-        return None
+        return get_provider_record(provider_id)
 
     @classmethod
     def get_sdk_type(cls, provider: Optional[Dict[str, Any]], provider_id: str = "") -> str:
@@ -222,8 +233,7 @@ class ClientManager:
         clear_api_key: bool = False,
         provider_name: Optional[str] = None,
     ) -> tuple[Optional[Dict[str, Any]], Optional[str], Optional[str]]:
-        all_providers = get_providers()
-        db_provider = next((p for p in all_providers if p["id"] == provider_id), None)
+        db_provider = cls.get_provider(provider_id)
 
         if db_provider is not None:
             provider = dict(db_provider)
@@ -242,6 +252,7 @@ class ClientManager:
                 effective_base_url = saved_base_url
                 origin_changed = False
         else:
+            all_providers = get_providers()
             clean_name = sanitize_provider_name(provider_name or provider_id) or "Provider"
             effective_base_url = str(override_base_url or "").strip()
             provider = {
@@ -393,7 +404,7 @@ class ClientManager:
             return None, err
 
         raw_url = provider.get("base_url") if base_url is None else base_url
-        base_url_val = (
+        base_url_val = _normalize_base_url(
             str(raw_url or "").strip()
             or _DEFAULT_PROVIDER_URLS.get(provider_id.lower(), "https://api.openai.com/v1")
         )
@@ -436,6 +447,9 @@ class ClientManager:
                 "name": sanitize_provider_name(provider_name or provider_id) or "Provider",
                 "is_enabled": True,
             }
+        elif provider_name and sanitize_provider_name(provider_name):
+            provider = dict(provider)
+            provider["name"] = sanitize_provider_name(provider_name)
 
         sdk_type = cls.get_sdk_type(provider, provider_id)
         adapter = get_provider_adapter(sdk_type)
@@ -503,7 +517,7 @@ class ClientManager:
             err_type = type(e).__name__.lower()
             is_net = _is_transport_exception(e)
             is_timeout = "timeout" in err_type or "timed out" in err_str
-            msg = f"Request timed out after {int(timeout)}s" if is_timeout else str(e)
+            msg = f"Request timed out after {int(per_call_timeout)}s" if is_timeout else str(e)
             if update_sync_state:
                 BackgroundModelSyncer.clear_provider_verified(provider_id)
                 status, brief = BackgroundModelSyncer.classify_sync_error(msg, is_net)
@@ -550,10 +564,13 @@ class BackgroundModelSyncer:
     _retry_backoff: Dict[str, tuple[int, float]] = {}
     _last_emitted_sig: Dict[str, tuple] = {}
     _in_flight: Set[str] = set()
+    _resync_requested: Set[str] = set()
+    _sync_generation: Dict[str, int] = {}
     _verified_providers: Set[str] = set()
     _verified_model_ids: Dict[str, Set[str]] = {}
     _sync_status: Dict[str, tuple[str, str]] = {}
     _watcher_thread: Optional[threading.Thread] = None
+    _watcher_wake: threading.Event = threading.Event()
 
     @staticmethod
     def classify_sync_error(err_msg: str, is_network_error: bool = False) -> tuple[str, str]:
@@ -607,7 +624,18 @@ class BackgroundModelSyncer:
         cls.set_sync_status(provider_id, status, brief)
         if status in ("invalid_key", "no_key", "network_error"):
             cls.clear_provider_verified(provider_id)
-        prov = next((p for p in get_providers() if p["id"] == provider_id), None)
+        if status == "network_error":
+            with cls._lock:
+                prev_count, _ = cls._retry_backoff.get(provider_id, (0, 0.0))
+                new_count = prev_count + 1
+                delay = min(300.0, 10.0 * (2 ** (new_count - 1)))
+                cls._retry_backoff[provider_id] = (new_count, time.monotonic() + delay)
+                cls._pending_network_retries.add(provider_id)
+                if not cls._watcher_thread or not cls._watcher_thread.is_alive():
+                    cls._watcher_thread = threading.Thread(target=cls._network_watcher_loop, daemon=True)
+                    cls._watcher_thread.start()
+                cls._watcher_wake.set()
+        prov = ClientManager.get_provider(provider_id)
         if prov:
             cls._emit_provider_update(prov)
 
@@ -676,8 +704,17 @@ class BackgroundModelSyncer:
             cls._last_emitted_sig.pop(provider_id, None)
 
     @classmethod
-    def set_bridge(cls, bridge: Any) -> None:
-        cls._bridge = bridge
+    def remove_provider_state(cls, provider_id: str) -> None:
+        """Purge all verification, retry, and status state for a deleted provider."""
+        with cls._lock:
+            cls._verified_providers.discard(provider_id)
+            cls._verified_model_ids.pop(provider_id, None)
+            cls._last_emitted_sig.pop(provider_id, None)
+            cls._pending_network_retries.discard(provider_id)
+            cls._retry_backoff.pop(provider_id, None)
+            cls._resync_requested.discard(provider_id)
+            cls._sync_status.pop(provider_id, None)
+            cls._sync_generation[provider_id] = cls._sync_generation.get(provider_id, 0) + 1
 
     @classmethod
     def start_background_sync(
@@ -702,111 +739,152 @@ class BackgroundModelSyncer:
             return
 
         providers = get_providers()
+        to_spawn: List[str] = []
         for p in providers:
-            if target_ids is not None and p["id"] not in target_ids:
+            pid = p["id"]
+            if target_ids is not None and pid not in target_ids:
                 continue
             if p.get("is_enabled") and p.get("has_api_key") and p.get("sync_status") != "ready":
-                cls.set_sync_status(p["id"], "checking", "CHECKING...")
-            threading.Thread(target=cls._sync_single_provider, args=(p["id"],), daemon=True).start()
+                cls.set_sync_status(pid, "checking", "CHECKING...")
+            with cls._lock:
+                cls._sync_generation[pid] = cls._sync_generation.get(pid, 0) + 1
+                if pid in cls._in_flight:
+                    cls._resync_requested.add(pid)
+                else:
+                    to_spawn.append(pid)
+        for pid in to_spawn:
+            threading.Thread(target=cls._sync_single_provider, args=(pid,), daemon=True).start()
 
     @classmethod
-    def _sync_single_provider(cls, provider_id: str) -> None:
+    def _sync_single_provider(cls, provider_id: str, from_watcher: bool = False) -> None:
         with cls._lock:
             if provider_id in cls._in_flight:
+                if not from_watcher:
+                    cls._resync_requested.add(provider_id)
                 return
             cls._in_flight.add(provider_id)
 
         try:
-            provider = ClientManager.get_provider(provider_id)
-            if not provider:
-                return
-
-            api_key = get_api_key_from_env(provider.get("name", ""))
-            sdk_type = ClientManager.get_sdk_type(provider, provider_id)
-            is_loopback = sdk_type == "openai" and is_loopback_endpoint(provider.get("base_url", ""))
-            has_auth = bool(api_key) or is_loopback
-            is_enabled = bool(provider.get("is_enabled", True))
-
-            if not is_enabled or not has_auth:
-                cls.clear_provider_verified(provider_id)
-                status, brief = cls.get_sync_status(provider_id, has_api_key=has_auth, is_enabled=is_enabled)
-                cls.set_sync_status(provider_id, status, brief)
+            while True:
                 with cls._lock:
+                    cls._resync_requested.discard(provider_id)
+                    start_gen = cls._sync_generation.get(provider_id, 0)
+
+                provider = ClientManager.get_provider(provider_id)
+                if not provider:
+                    with cls._lock:
+                        cls._pending_network_retries.discard(provider_id)
+                        cls._retry_backoff.pop(provider_id, None)
+                    return
+
+                api_key = get_api_key_from_env(provider.get("name", ""))
+                sdk_type = ClientManager.get_sdk_type(provider, provider_id)
+                is_loopback = sdk_type == "openai" and is_loopback_endpoint(provider.get("base_url", ""))
+                has_auth = bool(api_key) or is_loopback
+                is_enabled = bool(provider.get("is_enabled", True))
+
+                if not is_enabled or not has_auth:
+                    with cls._lock:
+                        stale = (provider_id in cls._resync_requested) or (cls._sync_generation.get(provider_id, 0) != start_gen)
+                    if stale:
+                        continue
+                    cls.clear_provider_verified(provider_id)
+                    status, brief = cls.get_sync_status(provider_id, has_api_key=has_auth, is_enabled=is_enabled)
+                    cls.set_sync_status(provider_id, status, brief)
+                    with cls._lock:
+                        cls._pending_network_retries.discard(provider_id)
+                        cls._retry_backoff.pop(provider_id, None)
+                    provider["has_api_key"] = has_auth
+                    provider["is_accessible"] = False
+                    provider["fetched_model_ids"] = []
+                    provider["sync_status"] = status
+                    provider["sync_error"] = brief
+                    cls._emit_provider_update(provider)
+                    return
+
+                fetched, err, is_network_error = ClientManager.fetch_remote_models(
+                    provider_id, timeout=60.0, update_sync_state=False
+                )
+                with cls._lock:
+                    stale = (provider_id in cls._resync_requested) or (cls._sync_generation.get(provider_id, 0) != start_gen)
+                if stale:
+                    continue
+
+                if err or not fetched:
+                    cls.clear_provider_verified(provider_id)
+                    if is_network_error:
+                        st, br = cls.classify_sync_error(err or "", True)
+                    elif err:
+                        st, br = cls.classify_sync_error(err, False)
+                    else:
+                        st, br = ("error", "NO MODELS")
+                    cls.set_sync_status(provider_id, st, br)
+                    latest_failed = ClientManager.get_provider(provider_id)
+                    if latest_failed:
+                        latest_failed["is_accessible"] = False
+                        latest_failed["fetched_model_ids"] = []
+                        latest_failed["sync_status"] = st
+                        latest_failed["sync_error"] = br
+                        cls._emit_provider_update(latest_failed)
+                    if is_network_error:
+                        with cls._lock:
+                            prev_count, _ = cls._retry_backoff.get(provider_id, (0, 0.0))
+                            new_count = prev_count + 1
+                            delay = min(300.0, 10.0 * (2 ** (new_count - 1)))
+                            cls._retry_backoff[provider_id] = (new_count, time.monotonic() + delay)
+                            cls._pending_network_retries.add(provider_id)
+                            cls._watcher_wake.set()
+                    return
+
+                fetched_ids = {m["id"] for m in fetched}
+                with cls._lock:
+                    if (provider_id in cls._resync_requested) or (cls._sync_generation.get(provider_id, 0) != start_gen):
+                        continue
                     cls._pending_network_retries.discard(provider_id)
                     cls._retry_backoff.pop(provider_id, None)
-                provider["has_api_key"] = has_auth
-                provider["is_accessible"] = False
-                provider["fetched_model_ids"] = []
-                provider["sync_status"] = status
-                provider["sync_error"] = brief
-                cls._emit_provider_update(provider)
-                return
+                    cls._verified_providers.add(provider_id)
+                    cls._verified_model_ids[provider_id] = set(fetched_ids)
+                    cls._sync_status[provider_id] = ("ready", "")
 
-            fetched, err, is_network_error = ClientManager.fetch_remote_models(provider_id, timeout=60.0)
+                with open_db() as conn:
+                    row = conn.execute("SELECT models_json FROM providers WHERE id = ?", (provider_id,)).fetchone()
+                raw_models_json = row["models_json"] if row else None
+                stored_models = json.loads(raw_models_json) if raw_models_json else []
 
-            if err or not fetched:
-                cls.clear_provider_verified(provider_id)
-                status, brief = cls.get_sync_status(provider_id, has_api_key=True, is_enabled=True)
-                latest_failed = ClientManager.get_provider(provider_id)
-                if latest_failed:
-                    latest_failed["is_accessible"] = False
-                    latest_failed["fetched_model_ids"] = []
-                    latest_failed["sync_status"] = status
-                    latest_failed["sync_error"] = brief
-                    cls._emit_provider_update(latest_failed)
-                if is_network_error:
-                    with cls._lock:
-                        prev_count, _ = cls._retry_backoff.get(provider_id, (0, 0.0))
-                        new_count = prev_count + 1
-                        delay = min(300.0, 10.0 * (2 ** (new_count - 1)))
-                        cls._retry_backoff[provider_id] = (new_count, time.monotonic() + delay)
-                        cls._pending_network_retries.add(provider_id)
-                return
+                latest_provider = ClientManager.get_provider(provider_id)
+                if not latest_provider:
+                    return
 
-            fetched_ids = {m["id"] for m in fetched}
-            with cls._lock:
-                cls._pending_network_retries.discard(provider_id)
-                cls._retry_backoff.pop(provider_id, None)
-                cls._verified_providers.add(provider_id)
-                cls._verified_model_ids[provider_id] = set(fetched_ids)
-                cls._sync_status[provider_id] = ("ready", "")
-
-            with open_db() as conn:
-                row = conn.execute("SELECT models_json FROM providers WHERE id = ?", (provider_id,)).fetchone()
-            raw_models_json = row["models_json"] if row else None
-            stored_models = json.loads(raw_models_json) if raw_models_json else []
-
-            latest_provider = ClientManager.get_provider(provider_id)
-            if not latest_provider:
-                return
-
-            clean_fetched_lower = {strip_model_prefix(mid).lower() for mid in fetched_ids}
-            retained = [
-                m
-                for m in stored_models
-                if m.get("id") in fetched_ids or strip_model_prefix(m.get("id", "")).lower() in clean_fetched_lower
-            ]
-            synced_models = retained[:5]
-            if raw_models_json is not None and synced_models != stored_models:
-                if not update_provider_models(provider_id, synced_models, expected_models_json=raw_models_json):
-                    latest_provider = ClientManager.get_provider(provider_id) or latest_provider
-                    synced_models = latest_provider.get("models", synced_models)
-            latest_provider["models"] = synced_models
-            latest_provider["fetched_model_ids"] = sorted(list(fetched_ids))
-            latest_provider["is_accessible"] = len(synced_models) > 0
-            latest_provider["sync_status"] = "ready"
-            latest_provider["sync_error"] = ""
-
-            if provider_id == "gemini":
-                ws_models = get_web_search_models()
-                kept_ws = [
+                clean_fetched_lower = {strip_model_prefix(mid).lower() for mid in fetched_ids}
+                retained = [
                     m
-                    for m in ws_models[1:]
+                    for m in stored_models
                     if m.get("id") in fetched_ids or strip_model_prefix(m.get("id", "")).lower() in clean_fetched_lower
                 ]
-                latest_provider["web_search_models"] = save_web_search_models([ws_models[0], *kept_ws])
+                synced_models = retained[:5]
+                if raw_models_json is not None and synced_models != stored_models:
+                    if not update_provider_models(provider_id, synced_models, expected_models_json=raw_models_json):
+                        latest_provider = ClientManager.get_provider(provider_id) or latest_provider
+                        synced_models = latest_provider.get("models", synced_models)
+                latest_provider["models"] = synced_models
+                latest_provider["fetched_model_ids"] = sorted(list(fetched_ids))
+                latest_provider["is_accessible"] = len(synced_models) > 0
+                latest_provider["sync_status"] = "ready"
+                latest_provider["sync_error"] = ""
 
-            cls._emit_provider_update(latest_provider)
+                if provider_id == "gemini":
+                    ws_models = get_web_search_models()
+                    kept_ws = [
+                        m
+                        for m in ws_models[1:]
+                        if m.get("id") in fetched_ids or strip_model_prefix(m.get("id", "")).lower() in clean_fetched_lower
+                    ]
+                    latest_provider["web_search_models"] = save_web_search_models([ws_models[0], *kept_ws])
+
+                cls._emit_provider_update(latest_provider)
+                with cls._lock:
+                    if provider_id not in cls._resync_requested:
+                        return
         finally:
             with cls._lock:
                 cls._in_flight.discard(provider_id)
@@ -815,31 +893,66 @@ class BackgroundModelSyncer:
     def _network_watcher_loop(cls) -> None:
         while True:
             try:
-                time.sleep(5.0)
+                with cls._lock:
+                    has_pending = bool(cls._pending_network_retries)
+                cls._watcher_wake.wait(timeout=5.0 if has_pending else None)
+                cls._watcher_wake.clear()
                 now = time.monotonic()
                 with cls._lock:
                     due = [
                         pid
                         for pid in cls._pending_network_retries
-                        if cls._retry_backoff.get(pid, (0, 0.0))[1] <= now
+                        if pid not in cls._in_flight and cls._retry_backoff.get(pid, (0, 0.0))[1] <= now
                     ]
 
                 if not due:
                     continue
 
-                base_urls = []
-                try:
-                    due_set = set(due)
-                    base_urls = [
-                        p.get("base_url", "")
-                        for p in get_providers()
-                        if p.get("id") in due_set and p.get("base_url")
-                    ]
-                except Exception as exc:
-                    _logger.debug("Could not read provider base_urls in network watcher: %s", exc)
+                loopback_due: List[tuple[str, Dict[str, Any]]] = []
+                remote_due: List[tuple[str, Dict[str, Any]]] = []
+                for pid in due:
+                    p = None
+                    try:
+                        p = ClientManager.get_provider(pid)
+                    except Exception as exc:
+                        _logger.debug("Could not read provider in network watcher: %s", exc)
+                        continue
+                    if not p or not p.get("is_enabled", True):
+                        with cls._lock:
+                            cls._pending_network_retries.discard(pid)
+                            cls._retry_backoff.pop(pid, None)
+                        continue
+                    sdk_type = ClientManager.get_sdk_type(p, pid)
+                    if sdk_type == "openai" and is_loopback_endpoint(p.get("base_url", "")):
+                        loopback_due.append((pid, p))
+                    else:
+                        remote_due.append((pid, p))
 
-                if _is_network_available(base_urls=base_urls):
-                    for pid in due:
-                        threading.Thread(target=cls._sync_single_provider, args=(pid,), daemon=True).start()
+                for pid, p in loopback_due:
+                    lb_url = (p.get("base_url") or "").strip()
+                    if lb_url and _is_network_available(base_urls=[lb_url]):
+                        threading.Thread(
+                            target=cls._sync_single_provider,
+                            args=(pid,),
+                            kwargs={"from_watcher": True},
+                            daemon=True,
+                        ).start()
+                    else:
+                        with cls._lock:
+                            prev_count, _ = cls._retry_backoff.get(pid, (0, 0.0))
+                            new_count = prev_count + 1
+                            delay = min(300.0, 10.0 * (2 ** max(0, new_count - 1)))
+                            cls._retry_backoff[pid] = (new_count, time.monotonic() + delay)
+
+                if remote_due:
+                    remote_urls = [str(p.get("base_url") or "").strip() for _pid, p in remote_due if p.get("base_url")]
+                    if _is_network_available(base_urls=remote_urls):
+                        for pid, _p in remote_due:
+                            threading.Thread(
+                                target=cls._sync_single_provider,
+                                args=(pid,),
+                                kwargs={"from_watcher": True},
+                                daemon=True,
+                            ).start()
             except Exception as e:
                 _logger.warning("Watcher loop exception: %s", e)

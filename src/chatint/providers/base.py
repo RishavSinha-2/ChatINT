@@ -6,13 +6,13 @@ import json
 import threading
 from typing import Any, Dict, List, Optional
 
+from chatint.catalog import normalize_agent_mode
 from chatint.logging_setup import get_logger
 from chatint.web_search_tool import (
     IMAGE_SEARCH_TOOL_NAME,
     WEB_SEARCH_TOOL_NAME,
     execute_image_search,
     execute_web_search,
-    get_web_search_system_hint,
     is_web_search_available,
 )
 
@@ -28,6 +28,7 @@ UNIFIED_THINKING_CHAINS: Dict[str, List[Optional[str]]] = {
     "none": [None],
 }
 
+_THINKING_CACHE_LOCK = threading.Lock()
 _RESOLVED_THINKING_CACHE: Dict[tuple[str, str, str], str] = {}
 
 
@@ -41,14 +42,16 @@ def get_unified_thinking_chain(
     full_chain = list(UNIFIED_THINKING_CHAINS.get(key, [None]))
 
     if provider_id and model_id:
-        cached = _RESOLVED_THINKING_CACHE.get((provider_id, model_id, key))
+        with _THINKING_CACHE_LOCK:
+            cached = _RESOLVED_THINKING_CACHE.get((provider_id, model_id, key))
         if cached is None:
             try:
                 from chatint.db import get_model_resolved_thinking
 
                 stored = get_model_resolved_thinking(provider_id, model_id, key)
                 if stored is not None:
-                    _RESOLVED_THINKING_CACHE[(provider_id, model_id, key)] = stored
+                    with _THINKING_CACHE_LOCK:
+                        _RESOLVED_THINKING_CACHE[(provider_id, model_id, key)] = stored
                     cached = stored
             except Exception as exc:
                 _logger.debug("Could not load resolved thinking level from DB: %s", exc)
@@ -67,7 +70,10 @@ def record_resolved_thinking_level(
     if provider_id and model_id:
         req = (requested_level or "none").strip().lower()
         res = (resolved_level or "none").strip().lower()
-        _RESOLVED_THINKING_CACHE[(provider_id, model_id, req)] = res
+        with _THINKING_CACHE_LOCK:
+            if _RESOLVED_THINKING_CACHE.get((provider_id, model_id, req)) == res:
+                return
+            _RESOLVED_THINKING_CACHE[(provider_id, model_id, req)] = res
         try:
             from chatint.db import update_model_resolved_thinking
 
@@ -82,23 +88,24 @@ def clear_resolved_thinking_cache(
     requested_level: Optional[str] = None,
 ) -> None:
     """Clear cached thinking levels in memory and SQLite."""
-    if not provider_id and not model_id:
-        _RESOLVED_THINKING_CACHE.clear()
-        return
+    with _THINKING_CACHE_LOCK:
+        if not provider_id and not model_id:
+            _RESOLVED_THINKING_CACHE.clear()
+            return
 
-    req = requested_level.strip().lower() if requested_level else None
-    if provider_id and model_id and req:
-        _RESOLVED_THINKING_CACHE.pop((provider_id, model_id, req), None)
-    else:
-        keys_to_del = [
-            k
-            for k in _RESOLVED_THINKING_CACHE
-            if (not provider_id or k[0] == provider_id)
-            and (not model_id or k[1] == model_id)
-            and (not req or k[2] == req)
-        ]
-        for k in keys_to_del:
-            _RESOLVED_THINKING_CACHE.pop(k, None)
+        req = requested_level.strip().lower() if requested_level else None
+        if provider_id and model_id and req:
+            _RESOLVED_THINKING_CACHE.pop((provider_id, model_id, req), None)
+        else:
+            keys_to_del = [
+                k
+                for k in list(_RESOLVED_THINKING_CACHE)
+                if (not provider_id or k[0] == provider_id)
+                and (not model_id or k[1] == model_id)
+                and (not req or k[2] == req)
+            ]
+            for k in keys_to_del:
+                _RESOLVED_THINKING_CACHE.pop(k, None)
 
     if provider_id:
         try:
@@ -381,21 +388,12 @@ from chatint.tools import (
     get_active_tools,
     get_tool_budget_limits,
     get_tool_spec,
-    to_anthropic_tools,
-    to_gemini_tools,
-    to_openai_tools,
+    tool_requires_approval,
 )
 
 
 def _resolve_search_enabled(web_search_enabled: bool) -> bool:
     return bool(web_search_enabled) and is_web_search_available()[0]
-
-
-def _append_search_system_hint(system_prompt: str, search_enabled: bool) -> str:
-    if not search_enabled:
-        return system_prompt
-    hint = get_web_search_system_hint()
-    return f"{system_prompt}\n\n{hint}".strip() if system_prompt else hint
 
 
 def _parse_tool_args(raw_args: Any) -> Dict[str, Any]:
@@ -423,13 +421,14 @@ def _prepare_tool_session(
     agent_mode: str,
     system_prompt: str,
     resolve_search_fn: Any = None,
+    assistant_msg_id: Optional[str] = None,
 ) -> tuple[bool, str, List[Any], str, int, int, Dict[str, Any]]:
     """Build active tools, system hint, budget caps, and mutable runtime approval state."""
     search_fn = resolve_search_fn or _resolve_search_enabled
     search_enabled = bool(search_fn(web_search_enabled))
     raw_ws = str(workspace_dir or "").strip()
     clean_ws = raw_ws if (raw_ws and Path(raw_ws).is_dir()) else ""
-    mode_norm = "auto" if str(agent_mode or "manual").strip().lower() == "auto" else "manual"
+    mode_norm = normalize_agent_mode(agent_mode)
     specs = get_active_tools(
         web_search_enabled=search_enabled,
         agent_enabled=bool(agent_enabled),
@@ -441,9 +440,20 @@ def _prepare_tool_session(
         workspace_dir=clean_ws,
         agent_mode=mode_norm,
     )
-    merged_system = f"{system_prompt}\n\n{hint}".strip() if (system_prompt and hint) else (system_prompt or hint)
+    agents_block = ""
+    loaded_agents_dirs: set[str] = set()
+    if agent_enabled:
+        from chatint.services.agents_md import resolve_agents_md_chain
+
+        agents_block, loaded_agents_dirs = resolve_agents_md_chain(clean_ws)
+    sys_parts = [p for p in (system_prompt, hint, agents_block) if p]
+    merged_system = "\n\n".join(sys_parts).strip()
     max_rounds, max_calls = get_tool_budget_limits(bool(agent_enabled))
-    runtime_state: Dict[str, Any] = {"agent_mode": mode_norm}
+    runtime_state: Dict[str, Any] = {
+        "agent_mode": mode_norm,
+        "message_id": str(assistant_msg_id or "").strip(),
+        "loaded_agents_dirs": loaded_agents_dirs,
+    }
     return search_enabled, clean_ws, specs, merged_system, max_rounds, max_calls, runtime_state
 
 
@@ -501,6 +511,30 @@ def _summarize_tool_step(tool_name: str, args: Dict[str, Any], result: Optional[
         if not result.get("ok", True):
             return str(result.get("error") or "Edit failed"), path_val[:140]
         return f"Edited {result.get('path', path_val)}", path_val[:140]
+    if tool_name == "delete_file":
+        path_val = str(args.get("path") or "")
+        if result is None:
+            return f"Deleting {path_val}", path_val[:140]
+        if not result.get("ok", True):
+            return str(result.get("error") or "Delete failed"), path_val[:140]
+        return f"Deleted {result.get('path', path_val)}", path_val[:140]
+    if tool_name == "run_command":
+        cmd_val = " ".join(str(args.get("command") or "").split())
+        short_cmd = cmd_val[:90] + ("..." if len(cmd_val) > 90 else "")
+        if result is None:
+            return f"Running `{short_cmd}`" if short_cmd else "Running command", cmd_val[:140]
+        if result.get("aborted"):
+            return "Command aborted", cmd_val[:140]
+        if result.get("timed_out"):
+            return f"Command timed out ({result.get('timeout_seconds', 30)}s)", cmd_val[:140]
+        if not result.get("ok", True):
+            err_txt = str(result.get("error") or "")
+            if err_txt:
+                return err_txt[:140], cmd_val[:140]
+        exit_code = result.get("exit_code")
+        if exit_code is not None:
+            return f"Command exited ({exit_code}): {short_cmd}" if short_cmd else f"Command exited ({exit_code})", cmd_val[:140]
+        return f"Ran `{short_cmd}`" if short_cmd else "Command complete", cmd_val[:140]
 
     arg_prev = json.dumps(args, ensure_ascii=False)[:140] if args else ""
     if result is None:
@@ -511,6 +545,8 @@ def _summarize_tool_step(tool_name: str, args: Dict[str, Any], result: Optional[
 def _build_result_preview(tool_name: str, result: Dict[str, Any]) -> str:
     """Create a compact preview string stored in persisted tool_trace records."""
     if not result.get("ok", True):
+        if tool_name == "run_command" and result.get("output"):
+            return str(result.get("output") or "")[:300]
         return str(result.get("error") or "Tool error")[:300]
     if tool_name == "read_file":
         return str(result.get("content") or "")[:300]
@@ -522,8 +558,13 @@ def _build_result_preview(tool_name: str, result: Dict[str, Any]) -> str:
         return ", ".join(hits)[:300]
     if tool_name == "fetch_url":
         return str(result.get("content") or "")[:300]
-    if tool_name in ("write_file", "edit_file"):
+    if tool_name in ("write_file", "edit_file", "delete_file"):
         return str(result.get("diff") or f"Updated {result.get('path', '')}")[:300]
+    if tool_name == "run_command":
+        out_txt = str(result.get("output") or "").strip()
+        if out_txt:
+            return out_txt[:300]
+        return f"exit_code={result.get('exit_code', 0)}"
     return json.dumps(result, ensure_ascii=False)[:300]
 
 
@@ -558,7 +599,7 @@ def _run_registered_tool_call(
             "status": status_val,
             "call_id": step_call_id,
             "summary": err_msg,
-            "args_preview": str(args.get("path") or args.get("query") or args.get("url") or "")[:140],
+            "args_preview": str(args.get("command") or args.get("path") or args.get("query") or args.get("url") or "")[:140],
             "result_preview": err_msg[:300],
             "error": err_msg,
             "duration_ms": dur_ms,
@@ -632,8 +673,8 @@ def _run_registered_tool_call(
         running_ev["stream_id"] = stream_id
     _safe_dispatch(bridge, running_ev)
 
-    effective_mode = "auto" if str((runtime_state or {}).get("agent_mode") or agent_mode).strip().lower() == "auto" else "manual"
-    if spec.mutating and effective_mode == "manual":
+    effective_mode = normalize_agent_mode((runtime_state or {}).get("agent_mode") or agent_mode)
+    if tool_requires_approval(spec, effective_mode):
         preview: Dict[str, Any] = {"ok": True, "path": str(args.get("path") or ""), "summary": running_summary, "diff": ""}
         if spec.preview_fn is not None:
             try:
@@ -649,7 +690,7 @@ def _run_registered_tool_call(
 
         if not stream_id:
             elapsed_ms = max(0, int(round((time.perf_counter() - t0) * 1000)))
-            return _record_and_emit_failure("Manual approval denied (no active stream session).", "denied", elapsed_ms)
+            return _record_and_emit_failure("Approval denied (no active stream session).", "denied", elapsed_ms)
 
         from chatint.db import update_conversation
         from chatint.services.stream_coordinator import StreamManager
@@ -667,32 +708,49 @@ def _run_registered_tool_call(
             "args_preview": args_preview,
         }
         _safe_dispatch(bridge, awaiting_ev)
-        _safe_dispatch(
-            bridge,
-            {
-                "type": "tool_approval_required",
-                "tab_id": tab_id,
-                "conversation_id": conversation_id,
-                "stream_id": stream_id,
-                "approval_id": approval_id,
-                "call_id": step_call_id,
-                "tool": tool_name,
-                "path": str(preview.get("path") or args.get("path") or ""),
-                "summary": str(preview.get("summary") or running_summary),
-                "diff": str(preview.get("diff") or ""),
-            },
-        )
-        decision = StreamManager.request_approval(tab_id, stream_id, approval_id, abort_event)
-        if abort_event.is_set() or decision == "deny":
+        approval_ev: Dict[str, Any] = {
+            "type": "tool_approval_required",
+            "tab_id": tab_id,
+            "conversation_id": conversation_id,
+            "stream_id": stream_id,
+            "approval_id": approval_id,
+            "call_id": step_call_id,
+            "tool": tool_name,
+            "category": spec.category,
+            "path": str(preview.get("path") or args.get("path") or ""),
+            "summary": str(preview.get("summary") or running_summary),
+            "diff": str(preview.get("diff") or ""),
+        }
+        if spec.category == "workspace_command":
+            approval_ev["command"] = str(preview.get("command") or args.get("command") or "")
+            approval_ev["cwd"] = str(preview.get("cwd") or args.get("cwd") or ".")
+            approval_ev["shell"] = str(preview.get("shell") or args.get("shell") or "powershell")
+            approval_ev["timeout_seconds"] = int(preview.get("timeout_seconds") or 30)
+        StreamManager.prepare_approval(tab_id, stream_id, approval_id)
+        try:
+            _safe_dispatch(bridge, approval_ev)
+            decision = StreamManager.request_approval(tab_id, stream_id, approval_id, abort_event)
+        except Exception:
+            StreamManager.cancel_approval(stream_id, approval_id)
+            raise
+        if abort_event.is_set() or decision in ("deny", "timeout"):
             elapsed_ms = max(0, int(round((time.perf_counter() - t0) * 1000)))
-            deny_msg = "Aborted while waiting for approval." if abort_event.is_set() else "User denied file modification."
+            if abort_event.is_set():
+                deny_msg = "Aborted while waiting for approval."
+            elif decision == "timeout":
+                deny_msg = "Approval timed out."
+            elif spec.category == "workspace_command":
+                deny_msg = "User denied command execution."
+            else:
+                deny_msg = "User denied file modification."
             return _record_and_emit_failure(deny_msg, "denied", elapsed_ms)
 
-        if decision == "allow_all_tab":
+        if decision in ("allow_edits_tab", "allow_all_tab"):
+            promoted_mode = "accept-edits" if decision == "allow_edits_tab" else "auto"
             if runtime_state is not None:
-                runtime_state["agent_mode"] = "auto"
+                runtime_state["agent_mode"] = promoted_mode
             try:
-                update_conversation(conversation_id, agent_mode="auto")
+                update_conversation(conversation_id, agent_mode=promoted_mode)
             except Exception:
                 pass
             _safe_dispatch(
@@ -702,7 +760,7 @@ def _run_registered_tool_call(
                     "tab_id": tab_id,
                     "conversation_id": conversation_id,
                     "stream_id": stream_id,
-                    "agent_mode": "auto",
+                    "agent_mode": promoted_mode,
                 },
             )
 
@@ -719,18 +777,50 @@ def _run_registered_tool_call(
         }
         _safe_dispatch(bridge, resumed_ev)
 
+    if abort_event.is_set():
+        elapsed_ms = max(0, int(round((time.perf_counter() - t0) * 1000)))
+        return _record_and_emit_failure("Aborted before tool execution.", "denied", elapsed_ms)
+
+    undo_snapshot: Optional[Dict[str, Any]] = None
+    if spec.category == "workspace_write" and clean_ws:
+        from chatint.tools.workspace_tools import capture_workspace_undo_snapshot
+
+        undo_snapshot = capture_workspace_undo_snapshot(clean_ws, tool_name, args)
+
     try:
         call_kwargs = dict(args)
         if spec.requires_workspace:
             call_kwargs["workspace_dir"] = clean_ws
-        if tool_name == WEB_SEARCH_TOOL_NAME:
-            call_kwargs["conversation_id"] = conversation_id
+        if spec.category == "workspace_command":
+            call_kwargs["abort_event"] = abort_event
         result = spec.handler(**call_kwargs)
     except Exception as exc:
         result = {"ok": False, "error": str(exc)}
 
     elapsed_ms = max(0, int(round((time.perf_counter() - t0) * 1000)))
     ok = bool(result.get("ok", True))
+    if ok and spec.category == "workspace_write" and undo_snapshot is not None:
+        from chatint.db import record_file_undo_op
+        from chatint.tools.workspace_tools import finalize_workspace_undo_snapshot
+
+        finalized = finalize_workspace_undo_snapshot(undo_snapshot)
+        if finalized is not None:
+            try:
+                record_file_undo_op(
+                    conversation_id=conversation_id,
+                    message_id=str((runtime_state or {}).get("message_id") or ""),
+                    call_id=step_call_id,
+                    tool_name=finalized["tool_name"],
+                    workspace_dir=finalized["workspace_dir"],
+                    rel_path=finalized["rel_path"],
+                    existed_before=bool(finalized["existed_before"]),
+                    before_raw=finalized.get("before_raw"),
+                    before_sha256=finalized.get("before_sha256", ""),
+                    after_sha256=finalized.get("after_sha256", ""),
+                    created_dirs=finalized.get("created_dirs") or [],
+                )
+            except Exception as exc:
+                _logger.debug("Skipped file undo capture for %s: %s", finalized.get("rel_path"), exc)
     status_val = "done" if ok else "error"
     done_summary, _ = _summarize_tool_step(tool_name, args, result)
     result_preview = _build_result_preview(tool_name, result)
@@ -751,23 +841,39 @@ def _run_registered_tool_call(
     }
     if not ok:
         done_ev["error"] = str(result.get("error") or done_summary)
+    if "exit_code" in result and result["exit_code"] is not None:
+        done_ev["exit_code"] = result["exit_code"]
     if stream_id:
         done_ev["stream_id"] = stream_id
     _safe_dispatch(bridge, done_ev)
 
     if tool_trace is not None:
-        tool_trace.append(
-            {
-                "call_id": step_call_id,
-                "tool": tool_name,
-                "status": status_val,
-                "summary": done_summary,
-                "args_preview": args_preview,
-                "result_preview": result_preview,
-                "diff": diff_str,
-                "duration_ms": elapsed_ms,
-            }
-        )
+        trace_rec: Dict[str, Any] = {
+            "call_id": step_call_id,
+            "tool": tool_name,
+            "status": status_val,
+            "summary": done_summary,
+            "args_preview": args_preview,
+            "result_preview": result_preview,
+            "diff": diff_str,
+            "duration_ms": elapsed_ms,
+        }
+        if "exit_code" in result and result["exit_code"] is not None:
+            trace_rec["exit_code"] = result["exit_code"]
+        tool_trace.append(trace_rec)
+
+    if spec.requires_workspace and clean_ws and isinstance(result, dict):
+        target_rel = str(args.get("path") or args.get("cwd") or "").strip()
+        if target_rel and target_rel not in (".", "./", ".\\"):
+            try:
+                from chatint.services.agents_md import collect_scoped_subdir_agents_md
+
+                loaded_dirs = runtime_state.setdefault("loaded_agents_dirs", set()) if runtime_state is not None else set()
+                scoped_md = collect_scoped_subdir_agents_md(Path(clean_ws), target_rel, loaded_dirs)
+                if scoped_md:
+                    result["scoped_agents_instructions"] = scoped_md
+            except Exception as exc:
+                _logger.debug("Skipped scoped AGENTS.md lookup for %s: %s", target_rel, exc)
     return result
 
 
@@ -790,17 +896,38 @@ def _execute_adapter_tool_call(
 ) -> Dict[str, Any]:
     """Dispatch web/image tools via adapter `web_runner` (preserving test mocks) and agent tools via registry."""
     if (not agent_enabled) or tool_name in (WEB_SEARCH_TOOL_NAME, IMAGE_SEARCH_TOOL_NAME):
-        if not web_search_enabled:
-            err_res = {"ok": False, "error": f"Tool '{tool_name}' is not enabled."}
+        step_cid = call_id or f"tc-{uuid.uuid4().hex[:10]}"
+        if not web_search_enabled or tool_name not in (WEB_SEARCH_TOOL_NAME, IMAGE_SEARCH_TOOL_NAME):
+            err_msg = f"Tool '{tool_name}' is not enabled."
+            if not agent_enabled and tool_name not in (WEB_SEARCH_TOOL_NAME, IMAGE_SEARCH_TOOL_NAME):
+                err_msg = f"Agent tool '{tool_name}' requires Agent Mode to be enabled."
+            arg_prev = _parse_tool_query(raw_args)[:140]
+            err_res = {"ok": False, "error": err_msg}
+            ev: Dict[str, Any] = {
+                "type": "tool_status",
+                "tab_id": tab_id,
+                "conversation_id": conversation_id,
+                "tool": tool_name,
+                "status": "error",
+                "call_id": step_cid,
+                "summary": err_msg,
+                "args_preview": arg_prev,
+                "result_preview": err_msg[:300],
+                "error": err_msg,
+                "duration_ms": 0,
+            }
+            if stream_id:
+                ev["stream_id"] = stream_id
+            _safe_dispatch(bridge, ev)
             if tool_trace is not None:
                 tool_trace.append(
                     {
-                        "call_id": call_id or f"tc-{uuid.uuid4().hex[:10]}",
+                        "call_id": step_cid,
                         "tool": tool_name,
                         "status": "error",
-                        "summary": err_res["error"],
-                        "args_preview": _parse_tool_query(raw_args)[:140],
-                        "result_preview": err_res["error"],
+                        "summary": err_msg,
+                        "args_preview": arg_prev,
+                        "result_preview": err_msg[:300],
                         "diff": "",
                         "duration_ms": 0,
                     }
@@ -815,7 +942,7 @@ def _execute_adapter_tool_call(
                 raw_args,
                 abort_event,
                 stream_id=stream_id,
-                call_id=call_id,
+                call_id=step_cid,
                 tool_trace=tool_trace,
             )
         t0 = time.perf_counter()
@@ -919,25 +1046,66 @@ def _run_web_search_tool_call(
         searching_ev["stream_id"] = stream_id
     _safe_dispatch(bridge, searching_ev)
 
+    def _emit_search_abort(dur_ms: int) -> Dict[str, Any]:
+        aborted_res = {"ok": False, "error": "Aborted by user."}
+        aborted_ev: Dict[str, Any] = {
+            "type": "tool_status",
+            "tab_id": tab_id,
+            "conversation_id": conversation_id,
+            "status": "error",
+            "tool": tool_kind,
+            "query": query,
+            "ok": False,
+            "call_id": step_call_id,
+            "summary": "Aborted by user.",
+            "args_preview": args_preview,
+            "result_preview": "Aborted by user.",
+            "error": "Aborted by user.",
+            "diff": "",
+            "duration_ms": dur_ms,
+        }
+        if stream_id:
+            aborted_ev["stream_id"] = stream_id
+        _safe_dispatch(bridge, aborted_ev)
+        if tool_trace is not None:
+            tool_trace.append(
+                {
+                    "call_id": step_call_id,
+                    "tool": tool_name,
+                    "status": "error",
+                    "summary": "Aborted by user.",
+                    "args_preview": args_preview,
+                    "result_preview": "Aborted by user.",
+                    "diff": "",
+                    "duration_ms": dur_ms,
+                }
+            )
+        return aborted_res
+
     if abort_event.is_set():
-        return {"ok": False, "error": "Aborted by user."}
+        return _emit_search_abort(0)
 
     t0 = time.perf_counter()
     if tool_name == IMAGE_SEARCH_TOOL_NAME:
-        result = execute_image_search(query, max_results=3)
-        if abort_event.is_set():
-            return {"ok": False, "error": "Aborted by user."}
+        try:
+            result = execute_image_search(query, max_results=3)
+        except Exception as exc:
+            result = {"ok": False, "images": [], "error": str(exc)}
         elapsed_ms = max(0, int(round((time.perf_counter() - t0) * 1000)))
+        if abort_event.is_set():
+            return _emit_search_abort(elapsed_ms)
+        ok_flag = bool(result.get("ok"))
+        term_status = "done" if ok_flag else "error"
         done_summary, _ = _summarize_tool_step(tool_name, args, result)
         result_preview = _build_result_preview(tool_name, result)
         done_ev: Dict[str, Any] = {
             "type": "tool_status",
             "tab_id": tab_id,
             "conversation_id": conversation_id,
-            "status": "done",
+            "status": term_status,
             "tool": "image_search",
             "query": query,
-            "ok": bool(result.get("ok")),
+            "ok": ok_flag,
             "images_found": len(result.get("images", [])),
             "call_id": step_call_id,
             "summary": done_summary,
@@ -946,6 +1114,8 @@ def _run_web_search_tool_call(
             "diff": "",
             "duration_ms": elapsed_ms,
         }
+        if not ok_flag:
+            done_ev["error"] = str(result.get("error") or done_summary)
         if stream_id:
             done_ev["stream_id"] = stream_id
         _safe_dispatch(bridge, done_ev)
@@ -954,7 +1124,7 @@ def _run_web_search_tool_call(
                 {
                     "call_id": step_call_id,
                     "tool": tool_name,
-                    "status": "done" if result.get("ok") else "error",
+                    "status": term_status,
                     "summary": done_summary,
                     "args_preview": args_preview,
                     "result_preview": result_preview,
@@ -964,20 +1134,25 @@ def _run_web_search_tool_call(
             )
         return result
 
-    result = execute_web_search(query, conversation_id=conversation_id)
-    if abort_event.is_set():
-        return {"ok": False, "error": "Aborted by user."}
+    try:
+        result = execute_web_search(query, conversation_id=conversation_id)
+    except Exception as exc:
+        result = {"ok": False, "error": str(exc), "results": [], "sources": []}
     elapsed_ms = max(0, int(round((time.perf_counter() - t0) * 1000)))
+    if abort_event.is_set():
+        return _emit_search_abort(elapsed_ms)
+    ok_flag = bool(result.get("ok"))
+    term_status = "done" if ok_flag else "error"
     done_summary, _ = _summarize_tool_step(tool_name, args, result)
     result_preview = _build_result_preview(tool_name, result)
     done_ev = {
         "type": "tool_status",
         "tab_id": tab_id,
         "conversation_id": conversation_id,
-        "status": "done",
+        "status": term_status,
         "tool": "web_search",
         "query": query,
-        "ok": bool(result.get("ok")),
+        "ok": ok_flag,
         "provider_used": result.get("provider_used", ""),
         "results_count": len(result.get("results") or result.get("sources") or []),
         "search_requests_used": int(result.get("search_requests_used") or 0),
@@ -990,6 +1165,8 @@ def _run_web_search_tool_call(
         "diff": "",
         "duration_ms": elapsed_ms,
     }
+    if not ok_flag:
+        done_ev["error"] = str(result.get("error") or done_summary)
     if stream_id:
         done_ev["stream_id"] = stream_id
     _safe_dispatch(bridge, done_ev)
@@ -998,7 +1175,7 @@ def _run_web_search_tool_call(
             {
                 "call_id": step_call_id,
                 "tool": tool_name,
-                "status": "done" if result.get("ok") else "error",
+                "status": term_status,
                 "summary": done_summary,
                 "args_preview": args_preview,
                 "result_preview": result_preview,

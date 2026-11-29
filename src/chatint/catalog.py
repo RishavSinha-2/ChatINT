@@ -1,9 +1,36 @@
 from __future__ import annotations
 
+import math
 import re
 from typing import Any, Dict, List, Optional
 
 PRIMARY_WEB_SEARCH_MODEL = "gemini-3.1-flash-lite"
+VALID_THINKING_LEVELS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max"})
+VALID_AGENT_MODES = ("manual", "accept-edits", "auto")
+
+
+def clamp_max_context(value: Any, default: int = 30) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(1, min(500, parsed))
+
+
+def normalize_thinking_level(level: Any, default: str = "none") -> str:
+    val = str(level or default).strip().lower()
+    return val if val in VALID_THINKING_LEVELS else default
+
+
+def normalize_agent_mode(mode: Any) -> str:
+    val = str(mode or "manual").strip().lower().replace("_", "-")
+    if val in ("accept-edits", "acceptedits"):
+        return "accept-edits"
+    if val == "auto":
+        return "auto"
+    return "manual"
 
 
 def strip_model_prefix(model_id: str) -> str:
@@ -82,14 +109,26 @@ def sort_models_newer_first(models: List[Dict[str, Any]]) -> List[Dict[str, Any]
     return sorted(models, key=model_recency_key, reverse=True)
 
 
+def _safe_price(value: Any) -> float:
+    if value is None or isinstance(value, bool):
+        return 0.0
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(parsed):
+        return 0.0
+    return max(0.0, parsed)
+
+
 def normalize_search_model_entry(m: Dict[str, Any]) -> Dict[str, Any]:
-    mid = strip_model_prefix((m.get("id") or "").strip())
+    mid = strip_model_prefix(str(m.get("id") or "").strip())
     return {
         "id": mid,
-        "name": strip_model_prefix((m.get("name") or mid).strip()) or mid,
-        "input_price": max(0.0, float(m.get("input_price") or 0.0)),
-        "cached_input_price": max(0.0, float(m.get("cached_input_price") or 0.0)),
-        "output_price": max(0.0, float(m.get("output_price") or 0.0)),
+        "name": strip_model_prefix(str(m.get("name") or mid).strip()) or mid,
+        "input_price": _safe_price(m.get("input_price")),
+        "cached_input_price": _safe_price(m.get("cached_input_price")),
+        "output_price": _safe_price(m.get("output_price")),
     }
 
 
@@ -134,14 +173,14 @@ def normalize_web_search_models(models: Optional[List[Dict[str, Any]]]) -> List[
 
 
 def normalize_model_entry(m: Dict[str, Any]) -> Dict[str, Any]:
-    mid = (m.get("id") or "").strip()
+    mid = str(m.get("id") or "").strip()
     entry: Dict[str, Any] = {
         "id": mid,
-        "name": (m.get("name") or mid).strip(),
+        "name": str(m.get("name") or mid).strip(),
         "supports_thinking": 1 if m.get("supports_thinking") else 0,
-        "input_price": float(m.get("input_price") or 0.0),
-        "cached_input_price": float(m.get("cached_input_price") or 0.0),
-        "output_price": float(m.get("output_price") or 0.0),
+        "input_price": _safe_price(m.get("input_price")),
+        "cached_input_price": _safe_price(m.get("cached_input_price")),
+        "output_price": _safe_price(m.get("output_price")),
     }
     raw_res = m.get("resolved_thinking")
     if isinstance(raw_res, dict):

@@ -19,11 +19,14 @@ _NAMING_SYSTEM_INSTRUCTION = (
 def _clean_generated_title(raw_title: str) -> Optional[str]:
     if not raw_title:
         return None
-    raw_title = re.sub(r"<think>[\s\S]*?</think>", "", raw_title).strip()
+    raw_title = re.sub(r"<think>[\s\S]*?</think>", "", raw_title, flags=re.IGNORECASE)
+    raw_title = re.sub(r"<think>[\s\S]*$", "", raw_title, flags=re.IGNORECASE).strip()
     raw_title = raw_title.split("\n")[0].strip().strip('"\'`.?!:;,-')
     if raw_title and len(raw_title) >= 2:
         if len(raw_title) > 42:
-            raw_title = raw_title[:39].rsplit(" ", 1)[0]
+            head = raw_title[:39]
+            split_head = head.rsplit(" ", 1)[0] if " " in head else head
+            raw_title = split_head if len(split_head.strip()) >= 4 else head.strip()
         return raw_title
     return None
 
@@ -50,6 +53,7 @@ def generate_chat_title(
     if not prompt or not prompt.strip():
         return "New Chat", 0, 0, 0
 
+    billed_usage = (0, 0, 0)
     if provider_id and model_id:
         try:
             provider = ClientManager.get_provider(provider_id)
@@ -69,6 +73,7 @@ def generate_chat_title(
                     res = adapter.complete_title(client, model_id, _NAMING_SYSTEM_INSTRUCTION, user_snippet)
                     if res:
                         raw_text, in_tok, out_tok, cache_tok = res
+                        billed_usage = (int(in_tok or 0), int(out_tok or 0), int(cache_tok or 0))
                         cleaned = _clean_generated_title(raw_text)
                         if cleaned:
                             return _finalize_title_usage(cleaned, user_snippet, in_tok, out_tok, cache_tok)
@@ -77,7 +82,7 @@ def generate_chat_title(
         except Exception as exc:
             _logger.debug("Chat title generation fell back to heuristic: %s", exc)
 
-    return _offline_heuristic_title(prompt), 0, 0, 0
+    return _offline_heuristic_title(prompt), billed_usage[0], billed_usage[1], billed_usage[2]
 
 
 def _offline_heuristic_title(prompt: str) -> str:
@@ -110,7 +115,9 @@ def _offline_heuristic_title(prompt: str) -> str:
         cleaned = " ".join(words[:6])
 
     if len(cleaned) > 38:
-        cleaned = cleaned[:35].rsplit(" ", 1)[0]
+        head = cleaned[:35]
+        split_head = head.rsplit(" ", 1)[0] if " " in head else head
+        cleaned = split_head if len(split_head.strip()) >= 4 else head.strip()
 
     title = cleaned.title().strip()
     return title or "New Chat"

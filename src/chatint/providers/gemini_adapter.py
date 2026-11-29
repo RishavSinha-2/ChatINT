@@ -97,16 +97,24 @@ class GeminiAdapter(ProviderAdapter):
                 )
                 if (getattr(resp, "text", "") or "").strip():
                     break
-            except Exception:
+            except Exception as exc:
                 resp = None
+                code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+                low = str(exc).lower()
+                if code in (401, 403, 404, 429) or any(
+                    tok in low for tok in ("unauthorized", "api_key_invalid", "api key not valid", "quota", "resource_exhausted", "timeout", "timed out")
+                ):
+                    break
 
         if resp:
             raw_text = (getattr(resp, "text", "") or "").strip()
             usage = getattr(resp, "usage_metadata", None)
+            cand_tok = getattr(usage, "candidates_token_count", 0) or 0
+            thought_tok = getattr(usage, "thoughts_token_count", 0) or 0
             return (
                 raw_text,
                 getattr(usage, "prompt_token_count", 0) or 0,
-                getattr(usage, "candidates_token_count", 0) or 0,
+                cand_tok + thought_tok,
                 getattr(usage, "cached_content_token_count", 0) or 0,
             )
         return None
@@ -203,6 +211,7 @@ def _stream_gemini(
             agent_mode=agent_mode,
             system_prompt=system_prompt,
             resolve_search_fn=_resolve_search_enabled,
+            assistant_msg_id=assistant_msg_id,
         )
         gemini_fn_tools = to_gemini_tools(active_specs)
 
@@ -217,13 +226,17 @@ def _stream_gemini(
             )
 
         def _build_config(
-            effort: Optional[str], mode: str = "level", with_tools: bool = True
+            effort: Optional[str], mode: str = "level", with_tools: bool = True, forbid_tools: bool = False
         ) -> genai_types.GenerateContentConfig:
             cfg_kwargs: Dict[str, Any] = {}
             if system_prompt:
                 cfg_kwargs["system_instruction"] = system_prompt
             if with_tools and gemini_fn_tools:
                 cfg_kwargs["tools"] = gemini_fn_tools
+                if forbid_tools:
+                    cfg_kwargs["tool_config"] = genai_types.ToolConfig(
+                        function_calling_config=genai_types.FunctionCallingConfig(mode="NONE")
+                    )
             if effort is not None:
                 if mode == "level":
                     parsed_lvl = getattr(genai_types.ThinkingLevel, str(effort).upper(), None)
@@ -303,16 +316,20 @@ def _stream_gemini(
             else:
                 effort_chain = [None if actual_thinking_level == "none" else actual_thinking_level]
 
-            use_tools_opts = (
-                [True, False]
-                if (
-                    gemini_fn_tools
-                    and tool_round < max_tool_rounds
-                    and total_executed_tool_calls < max_tool_calls
-                )
-                else [False]
+            allow_tools_this_round = bool(
+                gemini_fn_tools
+                and tool_round < max_tool_rounds
+                and total_executed_tool_calls < max_tool_calls
             )
+            has_tool_history = bool(gemini_fn_tools) and (tool_round > 0 or total_executed_tool_calls > 0)
+            if allow_tools_this_round:
+                use_tools_opts = [(True, False), (False, False)]
+            elif has_tool_history:
+                use_tools_opts = [(True, True), (False, False)]
+            else:
+                use_tools_opts = [(False, False)]
             active_stream = None
+            raw_stream_handle = None
             last_err = None
             round_api_start: Optional[float] = None
 
@@ -328,22 +345,34 @@ def _stream_gemini(
                     for mode in modes:
                         if abort_event.is_set():
                             break
-                        for with_tools in use_tools_opts:
+                        if mode == "level" and effort is not None:
+                            if getattr(genai_types.ThinkingLevel, str(effort).upper(), None) is None:
+                                continue
+                        for with_tools, forbid_tools in use_tools_opts:
                             if abort_event.is_set():
                                 break
+                            attempt_stream = None
                             try:
                                 attempt_start = time.perf_counter()
-                                raw_stream = client.models.generate_content_stream(
+                                attempt_stream = client.models.generate_content_stream(
                                     model=model_id,
                                     contents=contents,
-                                    config=_build_config(effort, mode=mode, with_tools=with_tools),
+                                    config=_build_config(effort, mode=mode, with_tools=with_tools, forbid_tools=forbid_tools),
                                 )
-                                stream_iter = iter(raw_stream)
+                                stream_iter = iter(attempt_stream)
                                 try:
                                     first_chunk = next(stream_iter)
                                     active_stream = itertools.chain([first_chunk], stream_iter)
+                                    raw_stream_handle = attempt_stream
                                 except StopIteration:
+                                    close_fn = getattr(attempt_stream, "close", None)
+                                    if callable(close_fn):
+                                        try:
+                                            close_fn()
+                                        except Exception:
+                                            pass
                                     active_stream = itertools.chain()
+                                    raw_stream_handle = None
                                 round_api_start = attempt_start
                                 actual_thinking_level = effort if effort is not None else "none"
                                 record_resolved_thinking_level(
@@ -353,6 +382,13 @@ def _stream_gemini(
                                 effort_connected = True
                                 break
                             except Exception as attempt_err:
+                                if attempt_stream is not None:
+                                    close_fn = getattr(attempt_stream, "close", None)
+                                    if callable(close_fn):
+                                        try:
+                                            close_fn()
+                                        except Exception:
+                                            pass
                                 if not _is_gemini_retryable_config_error(attempt_err):
                                     raise attempt_err
                                 if not with_tools:
@@ -364,7 +400,7 @@ def _stream_gemini(
                     if effort_connected or abort_event.is_set():
                         break
 
-                if active_stream is None and last_err is not None:
+                if not abort_event.is_set() and active_stream is None and last_err is not None:
                     raise last_err
             except Exception as e:
                 stream_had_error = True
@@ -388,6 +424,9 @@ def _stream_gemini(
                     True,
                     actual_thinking_level,
                 )
+
+            if active_stream is None or abort_event.is_set():
+                break
 
             if not has_emitted_start:
                 has_emitted_start = True
@@ -506,6 +545,13 @@ def _stream_gemini(
                 )
             finally:
                 _record_model_ms(timing_stats, round_api_start)
+                if raw_stream_handle is not None:
+                    close_fn = getattr(raw_stream_handle, "close", None)
+                    if callable(close_fn):
+                        try:
+                            close_fn()
+                        except Exception:
+                            pass
 
             _flush_think_buffer(
                 think_buffer,
@@ -563,6 +609,7 @@ def _stream_gemini(
                 if abort_event.is_set():
                     break
                 fc_name = getattr(fc, "name", "") or ""
+                raw_fc_id = getattr(fc, "id", None)
                 if total_executed_tool_calls >= max_tool_calls:
                     res = {
                         "ok": False,
@@ -583,7 +630,7 @@ def _stream_gemini(
                         raw_args=fc_args,
                         abort_event=abort_event,
                         stream_id=stream_id,
-                        call_id=getattr(fc, "id", None) or f"gm_{tool_round}_{len(fn_response_parts)}",
+                        call_id=raw_fc_id or f"gm_{tool_round}_{len(fn_response_parts)}",
                         workspace_dir=clean_ws,
                         runtime_state=runtime_state,
                         tool_trace=tool_trace,
@@ -592,7 +639,16 @@ def _stream_gemini(
                         web_runner=_run_web_search_tool_call,
                     )
                     total_executed_tool_calls += 1
-                fn_response_parts.append(genai_types.Part.from_function_response(name=fc_name, response=res))
+                if raw_fc_id:
+                    fn_response_parts.append(
+                        genai_types.Part(
+                            function_response=genai_types.FunctionResponse(
+                                id=raw_fc_id, name=fc_name, response=res
+                            )
+                        )
+                    )
+                else:
+                    fn_response_parts.append(genai_types.Part.from_function_response(name=fc_name, response=res))
 
             if not fn_response_parts or abort_event.is_set():
                 break
