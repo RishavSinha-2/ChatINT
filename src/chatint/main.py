@@ -17,6 +17,7 @@ from chatint.logging_setup import configure_logging, get_logger
 
 DEFAULT_MUTEX_NAME = "ChatInt_SingleInstance_Mutex_Local"
 _MUTEX_HANDLE = None
+_MUTEX_LOCK = threading.Lock()
 _logger = get_logger("chatint.main")
 
 
@@ -106,10 +107,16 @@ def _find_existing_chatint_hwnd(user32: Any, kernel32: Any) -> int:
 
 def _release_single_instance() -> None:
     """
-    Explicitly release and close the single-instance mutex handle so subsequent launches are never blocked.
+    Explicitly release and close the single-instance mutex handle on the owning thread so subsequent launches
+    are never blocked or raced during shutdown.
     """
     global _MUTEX_HANDLE
-    if sys.platform != "win32" or _MUTEX_HANDLE is None:
+    if sys.platform != "win32":
+        return
+    with _MUTEX_LOCK:
+        handle = _MUTEX_HANDLE
+        _MUTEX_HANDLE = None
+    if handle is None:
         return
     try:
         kernel32 = ctypes.windll.kernel32
@@ -118,12 +125,10 @@ def _release_single_instance() -> None:
         kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
         kernel32.CloseHandle.restype = wintypes.BOOL
 
-        kernel32.ReleaseMutex(_MUTEX_HANDLE)
-        kernel32.CloseHandle(_MUTEX_HANDLE)
+        kernel32.ReleaseMutex(handle)
+        kernel32.CloseHandle(handle)
     except Exception as exc:
         _logger.debug("Failed releasing single-instance mutex: %s", exc)
-    finally:
-        _MUTEX_HANDLE = None
 
 
 def _ensure_single_instance(mutex_name: str = DEFAULT_MUTEX_NAME) -> bool:
@@ -136,13 +141,11 @@ def _ensure_single_instance(mutex_name: str = DEFAULT_MUTEX_NAME) -> bool:
         return True
 
     try:
-        kernel32 = ctypes.windll.kernel32
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         user32 = ctypes.windll.user32
 
         kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
         kernel32.CreateMutexW.restype = wintypes.HANDLE
-        kernel32.GetLastError.argtypes = []
-        kernel32.GetLastError.restype = wintypes.DWORD
         kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
         kernel32.WaitForSingleObject.restype = wintypes.DWORD
 
@@ -154,14 +157,18 @@ def _ensure_single_instance(mutex_name: str = DEFAULT_MUTEX_NAME) -> bool:
         user32.SetForegroundWindow.restype = wintypes.BOOL
 
         _MUTEX_HANDLE = kernel32.CreateMutexW(None, True, mutex_name)
+        last_err = ctypes.get_last_error()
+        if not _MUTEX_HANDLE:
+            return True
         # ERROR_ALREADY_EXISTS = 183
-        if kernel32.GetLastError() == 183:
+        if last_err == 183:
             if mutex_name == DEFAULT_MUTEX_NAME:
                 hwnd = _find_existing_chatint_hwnd(user32, kernel32)
                 if hwnd:
                     if user32.IsIconic(hwnd):
                         user32.ShowWindow(hwnd, 9)  # SW_RESTORE only if minimized
                     user32.SetForegroundWindow(hwnd)
+                    _release_single_instance()
                     return False
 
                 # If no visible window was found, a previous instance is likely closing/shutting down.
@@ -179,7 +186,7 @@ def _ensure_single_instance(mutex_name: str = DEFAULT_MUTEX_NAME) -> bool:
                     if user32.IsIconic(hwnd):
                         user32.ShowWindow(hwnd, 9)
                     user32.SetForegroundWindow(hwnd)
-                    return False
+            _release_single_instance()
             return False
     except Exception as exc:
         _logger.warning("Single-instance check skipped: %s", exc)
@@ -324,7 +331,14 @@ def _attach_origin_guard(window: webview.Window, bridge: DesktopBridge, index_ht
 
         bridge._set_origin_trusted(False)
         _logger.warning("Blocked navigation to external/untrusted URL: %s", current_url)
-        threading.Timer(0.01, window.load_url, args=(pinned_url[0],)).start()
+
+        def _safe_reload() -> None:
+            try:
+                window.load_url(pinned_url[0])
+            except Exception:
+                pass
+
+        threading.Timer(0.01, _safe_reload).start()
 
     window.events.initialized += _on_initialized
     window.events.shown += _on_shown
@@ -332,7 +346,6 @@ def _attach_origin_guard(window: webview.Window, bridge: DesktopBridge, index_ht
     # on the WinForms STA UI thread before `loaded` is set. `NavigationStarting` + `loaded` cover both pre/post load.
     window.events.loaded += _verify_current_url
     window.events.closing += bridge.flush_tabs_state
-    window.events.closed += _release_single_instance
 
 
 def main() -> None:
@@ -377,6 +390,7 @@ def main() -> None:
     if window is None:
         _logger.error("Failed to create webview window.")
         return
+    window.expose(*bridge.as_exposed_rpc_functions())
     bridge._attach_window(window, index_html.resolve().as_uri())
     _attach_origin_guard(window, bridge, index_html)
 
@@ -384,6 +398,12 @@ def main() -> None:
     try:
         webview.start(debug=False, icon=str(icon_path) if icon_path.exists() else None)
     finally:
+        try:
+            from chatint.services.stream_coordinator import StreamManager
+
+            StreamManager.abort_all(wait_timeout=1.5)
+        except Exception as exc:
+            _logger.debug("Stream shutdown cleanup skipped: %s", exc)
         bridge.flush_tabs_state()
         _release_single_instance()
 

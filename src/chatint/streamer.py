@@ -8,7 +8,6 @@ warnings.filterwarnings("ignore", category=SyntaxWarning)
 
 from chatint.providers import (
     UNIFIED_THINKING_CHAINS,
-    _append_search_system_hint,
     _build_anthropic_effort_candidates,
     _clamp_openai_effort,
     _emit_api_error,
@@ -100,7 +99,6 @@ __all__ = [
     "StreamManager",
     "UNIFIED_THINKING_CHAINS",
     "_SDK_STREAMERS",
-    "_append_search_system_hint",
     "_build_anthropic_effort_candidates",
     "_clamp_openai_effort",
     "_emit_api_error",

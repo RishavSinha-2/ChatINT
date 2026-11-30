@@ -19,14 +19,22 @@ _SECRET_PATTERNS = [
     re.compile(r"(hf_[A-Za-z0-9_-]{6})[A-Za-z0-9_-]+"),
     re.compile(r"(csk-[A-Za-z0-9_-]{6})[A-Za-z0-9_-]+"),
     re.compile(r"(dpapi:)[A-Za-z0-9+/=_-]{8,}"),
-    re.compile(r"(Bearer\s+[A-Za-z0-9._-]{4})[A-Za-z0-9._-]+", re.IGNORECASE),
     re.compile(
-        r"((?:x-api-key|x-goog-api-key|authorization)\s*[:=]\s*['\"]?[A-Za-z0-9._-]{4})[A-Za-z0-9._-]+",
+        r"((?:x-api-key|x-goog-api-key)\s*[:=]\s*['\"]?[A-Za-z0-9._+/=-]{0,4})[A-Za-z0-9._+/=-]+",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(authorization\s*[:=]\s*['\"]?(?:Bearer|Basic|Token|ApiKey|Digest|AWS4-HMAC-SHA256)\s+)[A-Za-z0-9._+/=-]+",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(Bearer\s+[A-Za-z0-9._+/=-]{0,4})[A-Za-z0-9._+/=-]+", re.IGNORECASE),
+    re.compile(
+        r"(authorization\s*[:=]\s*['\"]?[A-Za-z0-9._+/=-]{0,4})[A-Za-z0-9._+/=-]+",
         re.IGNORECASE,
     ),
     re.compile(r"([?&](?:api_)?key=)[A-Za-z0-9._%-]{6,}", re.IGNORECASE),
     re.compile(
-        r"([A-Z0-9_]*API_KEY\s*=\s*)([^\s\"']+|\"(?:\\.|[^\"\\])*\"|'[^']*')",
+        r"(\b[A-Z0-9_]*API_KEY\s*=\s*)([^\s\"']+|\"(?:\\.|[^\"\\])*\"|'[^']*')",
         re.IGNORECASE,
     ),
 ]
@@ -75,19 +83,6 @@ def scrub_secrets(text: str) -> str:
     return out
 
 
-class _SecretScrubFilter(logging.Filter):
-    def filter(self, record: logging.LogRecord) -> bool:
-        try:
-            msg = record.getMessage()
-            scrubbed = scrub_secrets(msg)
-            if scrubbed != msg:
-                record.msg = scrubbed
-                record.args = ()
-        except Exception:
-            pass
-        return True
-
-
 class _SecretScrubFormatter(logging.Formatter):
     """Formats the complete log entry (including exc_info tracebacks) and scrubs all secrets."""
 
@@ -119,7 +114,6 @@ def configure_logging(log_dir: Optional[Path] = None) -> logging.Logger:
         formatter = _SecretScrubFormatter(
             "%(asctime)s [%(levelname)s] %(name)s (%(threadName)s): %(message)s"
         )
-        scrub_filter = _SecretScrubFilter()
 
         if log_dir is not None or "unittest" not in sys.modules:
             try:
@@ -131,7 +125,6 @@ def configure_logging(log_dir: Optional[Path] = None) -> logging.Logger:
                 )
                 file_handler.setLevel(logging.INFO)
                 file_handler.setFormatter(formatter)
-                file_handler.addFilter(scrub_filter)
                 logger.addHandler(file_handler)
             except OSError:
                 pass
@@ -140,7 +133,6 @@ def configure_logging(log_dir: Optional[Path] = None) -> logging.Logger:
             stream_handler = logging.StreamHandler()
             stream_handler.setLevel(logging.WARNING)
             stream_handler.setFormatter(formatter)
-            stream_handler.addFilter(scrub_filter)
             logger.addHandler(stream_handler)
 
         orig_sys_hook = sys.excepthook
@@ -172,4 +164,5 @@ def configure_logging(log_dir: Optional[Path] = None) -> logging.Logger:
 
 def get_logger(name: str = "chatint") -> logging.Logger:
     configure_logging()
-    return logging.getLogger(name if name.startswith("chatint") else f"chatint.{name}")
+    full_name = name if (name == "chatint" or name.startswith("chatint.")) else f"chatint.{name}"
+    return logging.getLogger(full_name)

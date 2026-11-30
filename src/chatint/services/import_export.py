@@ -6,8 +6,13 @@ from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional
 
+from chatint.catalog import (
+    clamp_max_context as _clamp_max_context,
+    normalize_agent_mode as _normalize_agent_mode,
+    normalize_thinking_level as _normalize_thinking_level,
+)
+
 MAX_IMPORT_BYTES = 25 * 1024 * 1024  # 25 MB safety limit
-_VALID_THINKING_LEVELS = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
 
 _CONV_META_RE = re.compile(r"^<!--\s*chatint-conv-meta:\s*(\{.*\})\s*-->$")
 _MSG_META_RE = re.compile(r"^<!--\s*chatint-msg-meta:\s*(\{.*\})\s*-->$")
@@ -19,19 +24,6 @@ _LEGACY_THOUGHT_RE = re.compile(
     r"<details>\s*<summary>\s*Thought Process\s*</summary>\s*([\s\S]*?)\s*</details>",
     re.IGNORECASE,
 )
-
-
-def _clamp_max_context(value: Any, default: int = 30) -> int:
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError):
-        return default
-    return max(1, min(500, parsed))
-
-
-def _normalize_thinking_level(level: Any) -> str:
-    val = str(level or "none").strip().lower()
-    return val if val in _VALID_THINKING_LEVELS else "none"
 
 
 def _sanitize_msg_role(role: Any) -> str:
@@ -63,11 +55,120 @@ def read_chat_file_safely(path: Path) -> str:
 
 
 def _escape_details_for_markdown(thought: str) -> str:
-    return re.sub(r"</details>", "&lt;/details&gt;", thought, flags=re.IGNORECASE)
+    escaped = re.sub(r"</details>", "&lt;/details&gt;", thought, flags=re.IGNORECASE)
+    escaped = re.sub(r"<!--\s*chatint-thought-end\s*-->", "&lt;!-- chatint-thought-end --&gt;", escaped, flags=re.IGNORECASE)
+    return re.sub(
+        r"(?im)^(###)(\s+(?:User|System|Assistant)\b)",
+        r"&#35;&#35;&#35;\2",
+        escaped,
+    )
 
 
 def _unescape_details_from_markdown(thought: str) -> str:
-    return re.sub(r"&lt;/details&gt;", "</details>", thought, flags=re.IGNORECASE)
+    unescaped = re.sub(r"&lt;/details&gt;", "</details>", thought, flags=re.IGNORECASE)
+    unescaped = re.sub(r"&lt;!--\s*chatint-thought-end\s*--&gt;", "<!-- chatint-thought-end -->", unescaped, flags=re.IGNORECASE)
+    return re.sub(r"(?im)^&#35;&#35;&#35;(\s+(?:User|System|Assistant)\b)", r"###\1", unescaped)
+
+
+def _is_opening_fence(stripped: str) -> Optional[str]:
+    """Return the opening fence token (` ``` ` or `~~~`) if `stripped` is a valid CommonMark opening fence."""
+    m = re.match(r"^(`{3,}|~{3,})", stripped)
+    if not m:
+        return None
+    f_str = m.group(1)
+    if f_str[0] == "`" and "`" in stripped[len(f_str) :]:
+        return None
+    return f_str
+
+
+def _transform_non_fenced_lines(text: str, transform_fn) -> str:
+    """Apply `transform_fn` only to lines outside properly closed Markdown code fences."""
+    if not text:
+        return ""
+    lines = text.splitlines(keepends=True)
+    raw_stripped = [ln.rstrip("\r\n") for ln in lines]
+    max_bt, max_td, _, _ = _precompute_closing_state(raw_stripped)
+    in_char = ""
+    in_len = 0
+    out: List[str] = []
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if not in_char:
+            f_str = _is_opening_fence(stripped)
+            if f_str:
+                max_avail = max_bt[idx] if f_str[0] == "`" else max_td[idx]
+                if max_avail >= len(f_str):
+                    in_char = f_str[0]
+                    in_len = len(f_str)
+                out.append(line)
+                continue
+        else:
+            f_match = re.match(r"^(`{3,}|~{3,})", stripped)
+            if f_match:
+                f_str = f_match.group(1)
+                if f_str[0] == in_char and len(f_str) >= in_len and stripped == f_str:
+                    in_char = ""
+                    in_len = 0
+                    out.append(line)
+                    continue
+        out.append(line if in_char else transform_fn(line))
+    return "".join(out)
+
+
+def _escape_content_for_markdown(content: str) -> str:
+    """Escape un-fenced turn headers, ChatInt markers, and unclosed fences in message content for lossless round-trips."""
+    def _esc_line(line: str) -> str:
+        line = re.sub(r"(?i)^(\s*)###(\s+(?:User|System|Assistant)\b)", r"\1&#35;&#35;&#35;\2", line)
+        line = re.sub(r"(?i)<details>(?=\s*(?:<summary>\s*Thought Process\s*</summary>|$))", r"&lt;details&gt;", line)
+        line = re.sub(r"(?i)<!--(\s*chatint-(?:thought-start|thought-end|msg-meta:|conv-meta:))", r"&lt;!--\1", line)
+        return line
+
+    escaped = _transform_non_fenced_lines(content, _esc_line)
+    # Also escape any unclosed opening fence lines (where max_avail < fence_len) so they cannot swallow later turns.
+    lines = escaped.splitlines(keepends=True)
+    raw_stripped = [ln.rstrip("\r\n") for ln in lines]
+    max_bt, max_td, _, _ = _precompute_closing_state(raw_stripped)
+    in_char = ""
+    in_len = 0
+    out: List[str] = []
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if not in_char:
+            f_str = _is_opening_fence(stripped)
+            if f_str:
+                max_avail = max_bt[idx] if f_str[0] == "`" else max_td[idx]
+                if max_avail >= len(f_str):
+                    in_char = f_str[0]
+                    in_len = len(f_str)
+                else:
+                    line = re.sub(
+                        r"^(\s*)(`{3,}|~{3,})",
+                        lambda m: m.group(1) + ("&#96;" * len(m.group(2)) if m.group(2)[0] == "`" else "&#126;" * len(m.group(2))),
+                        line,
+                    )
+        else:
+            f_match = re.match(r"^(`{3,}|~{3,})", stripped)
+            if f_match and f_match.group(1)[0] == in_char and len(f_match.group(1)) >= in_len and stripped == f_match.group(1):
+                in_char = ""
+                in_len = 0
+        out.append(line)
+    return "".join(out)
+
+
+def _unescape_content_from_markdown(content: str) -> str:
+    """Restore escaped turn headers, ChatInt markers, and escaped unclosed fences in imported Markdown message bodies."""
+    def _unesc_line(line: str) -> str:
+        line = re.sub(r"(?i)^(\s*)&#35;&#35;&#35;(\s+(?:User|System|Assistant)\b)", r"\1###\2", line)
+        line = re.sub(r"(?i)&lt;details&gt;(?=\s*(?:<summary>\s*Thought Process\s*</summary>|$))", r"<details>", line)
+        line = re.sub(r"(?i)&lt;!--(\s*chatint-(?:thought-start|thought-end|msg-meta:|conv-meta:))", r"<!--\1", line)
+        line = re.sub(
+            r"^(\s*)((?:&#96;){3,}|(?:&#126;){3,})",
+            lambda m: m.group(1) + ("`" * (len(m.group(2)) // 5) if "96" in m.group(2) else "~" * (len(m.group(2)) // 6)),
+            line,
+        )
+        return line
+
+    return _transform_non_fenced_lines(content, _unesc_line)
 
 
 def _dump_meta_json(payload: Dict[str, Any]) -> str:
@@ -80,7 +181,7 @@ def format_conversation_markdown(conv: Dict[str, Any]) -> str:
 
     conv_meta: Dict[str, Any] = {
         "max_context_messages": _clamp_max_context(conv.get("max_context_messages"), default=30),
-        "agent_mode": "auto" if str(conv.get("agent_mode") or "manual").strip().lower() == "auto" else "manual",
+        "agent_mode": _normalize_agent_mode(conv.get("agent_mode")),
         "is_auto_named": bool(conv.get("is_auto_named", True)),
     }
     if conv.get("workspace_dir"):
@@ -137,7 +238,8 @@ def format_conversation_markdown(conv: Dict[str, Any]) -> str:
                 f"<details><summary>Thought Process</summary>\n\n{escaped_thought}\n\n</details>\n"
                 "<!-- chatint-thought-end -->\n"
             )
-        lines.append(f"{msg.get('content', '')}\n")
+        escaped_body = _escape_content_for_markdown(str(msg.get("content", "") or ""))
+        lines.append(f"{escaped_body}\n")
 
     return "\n".join(lines)
 
@@ -160,25 +262,40 @@ def _normalize_json_msg(m: Dict[str, Any]) -> Dict[str, Any]:
         "worked_ms": _safe_nonneg_int(m.get("worked_ms")),
         "tool_trace": tool_trace,
     }
-    if isinstance(m.get("created_at"), (int, float)):
+    if isinstance(m.get("created_at"), (int, float)) and type(m.get("created_at")) is not bool:
         out["created_at"] = float(m["created_at"])
     return out
 
 
-def _has_closing_fence(lines: List[str], start_idx: int, fence_char: str, fence_len: int) -> bool:
-    """Return True only if a matching closing code fence exists ahead in the document."""
-    for j in range(start_idx + 1, len(lines)):
+def _precompute_closing_state(lines: List[str]) -> tuple[List[int], List[int], int, int]:
+    """Precompute linear O(N) ahead closing-fence lengths and last thought/details indices."""
+    n = len(lines)
+    max_bt = [0] * n
+    max_td = [0] * n
+    best_bt = 0
+    best_td = 0
+    last_thought_end = -1
+    last_details_end = -1
+    close_fence_re = re.compile(r"^(`{3,}|~{3,})$")
+
+    for j in range(n - 1, -1, -1):
+        max_bt[j] = best_bt
+        max_td[j] = best_td
         s = lines[j].strip()
-        m = re.match(r"^(`{3,}|~{3,})$", s)
-        if m and m.group(1)[0] == fence_char and len(m.group(1)) >= fence_len:
-            return True
-    return False
+        m = close_fence_re.match(s)
+        if m:
+            tok = m.group(1)
+            if tok[0] == "`" and len(tok) > best_bt:
+                best_bt = len(tok)
+            elif tok[0] == "~" and len(tok) > best_td:
+                best_td = len(tok)
+        low = s.lower()
+        if last_thought_end == -1 and "<!-- chatint-thought-end -->" in low:
+            last_thought_end = j
+        if last_details_end == -1 and "</details>" in low:
+            last_details_end = j
 
-
-def _has_closing_marker(lines: List[str], start_idx: int, end_marker: str) -> bool:
-    """Return True if a closing delimiter marker appears on or after start_idx."""
-    needle = end_marker.lower()
-    return any(needle in lines[j].lower() for j in range(start_idx, len(lines)))
+    return max_bt, max_td, last_thought_end, last_details_end
 
 
 def parse_chat_file_content(content: str, filename: str = "") -> Dict[str, Any]:
@@ -197,8 +314,10 @@ def parse_chat_file_content(content: str, filename: str = "") -> Dict[str, Any]:
     try:
         data = json.loads(content_str)
         if isinstance(data, dict):
-            title = data.get("title") or (Path(filename).stem if filename else "") or "Imported Chat"
-            system_prompt = data.get("system_prompt") or ""
+            raw_title = data.get("title")
+            title = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else ((Path(filename).stem if filename else "") or "Imported Chat")
+            raw_sys = data.get("system_prompt")
+            system_prompt = raw_sys if isinstance(raw_sys, str) else ""
             max_context = _clamp_max_context(data.get("max_context_messages"), default=30)
             messages = [_normalize_json_msg(m) for m in (data.get("messages") or []) if isinstance(m, dict)]
             res: Dict[str, Any] = {
@@ -206,14 +325,14 @@ def parse_chat_file_content(content: str, filename: str = "") -> Dict[str, Any]:
                 "system_prompt": system_prompt,
                 "max_context": max_context,
                 "workspace_dir": str(data.get("workspace_dir") or "").strip(),
-                "agent_mode": "auto" if str(data.get("agent_mode") or "manual").strip().lower() == "auto" else "manual",
+                "agent_mode": _normalize_agent_mode(data.get("agent_mode")),
                 "messages": messages,
             }
             if isinstance(data.get("is_auto_named"), bool):
                 res["is_auto_named"] = data["is_auto_named"]
-            if isinstance(data.get("created_at"), (int, float)):
+            if isinstance(data.get("created_at"), (int, float)) and type(data.get("created_at")) is not bool:
                 res["created_at"] = float(data["created_at"])
-            if isinstance(data.get("updated_at"), (int, float)):
+            if isinstance(data.get("updated_at"), (int, float)) and type(data.get("updated_at")) is not bool:
                 res["updated_at"] = float(data["updated_at"])
             if isinstance(data.get("token_stats"), dict):
                 res["token_stats"] = data["token_stats"]
@@ -247,11 +366,13 @@ def parse_chat_file_content(content: str, filename: str = "") -> Dict[str, Any]:
     messages = []
 
     raw_lines = content_str.splitlines()
+    max_bt_ahead, max_td_ahead, last_thought_end, last_details_end = _precompute_closing_state(raw_lines)
     in_fence_char = ""
     in_fence_len = 0
     in_delimited_thought = False
     in_legacy_details = False
     collecting_sys_quote = False
+    has_conv_meta = False
     current_role: Optional[str] = None
     current_model_id = ""
     current_msg_meta: Dict[str, Any] = {}
@@ -263,15 +384,42 @@ def parse_chat_file_content(content: str, filename: str = "") -> Dict[str, Any]:
         body = "\n".join(current_body_lines).strip()
         thinking_content = ""
 
-        delim_match = _THOUGHT_DELIM_RE.search(body)
-        if delim_match:
-            thinking_content = _unescape_details_from_markdown(delim_match.group(1).strip())
-            body = (body[: delim_match.start()] + "\n" + body[delim_match.end() :]).strip()
-        else:
-            legacy_match = _LEGACY_THOUGHT_RE.search(body)
-            if legacy_match:
-                thinking_content = _unescape_details_from_markdown(legacy_match.group(1).strip())
-                body = (body[: legacy_match.start()] + "\n" + body[legacy_match.end() :]).strip()
+        if current_role == "assistant":
+            # Build fence-masked body with identical offsets so fenced code blocks never match thought regexes
+            f_lines = body.splitlines(keepends=True)
+            f_stripped = [ln.rstrip("\r\n") for ln in f_lines]
+            f_bt, f_td, _, _ = _precompute_closing_state(f_stripped)
+            f_char, f_len = "", 0
+            masked_parts: List[str] = []
+            for f_idx, f_ln in enumerate(f_lines):
+                st = f_ln.strip()
+                is_fenced_line = bool(f_char)
+                if not f_char:
+                    open_f = _is_opening_fence(st)
+                    if open_f:
+                        avail = f_bt[f_idx] if open_f[0] == "`" else f_td[f_idx]
+                        if avail >= len(open_f):
+                            f_char, f_len = open_f[0], len(open_f)
+                            is_fenced_line = True
+                else:
+                    fm = re.match(r"^(`{3,}|~{3,})", st)
+                    if fm and fm.group(1)[0] == f_char and len(fm.group(1)) >= f_len and st == fm.group(1):
+                        f_char, f_len = "", 0
+                        is_fenced_line = True
+                masked_parts.append(re.sub(r"[^\r\n]", " ", f_ln) if is_fenced_line else f_ln)
+            search_body = "".join(masked_parts)
+
+            delim_match = _THOUGHT_DELIM_RE.search(search_body)
+            if delim_match:
+                thinking_content = _unescape_details_from_markdown(body[delim_match.start(1) : delim_match.end(1)].strip())
+                body = (body[: delim_match.start()] + "\n" + body[delim_match.end() :]).strip()
+            else:
+                legacy_match = _LEGACY_THOUGHT_RE.search(search_body)
+                if legacy_match:
+                    thinking_content = _unescape_details_from_markdown(body[legacy_match.start(1) : legacy_match.end(1)].strip())
+                    body = (body[: legacy_match.start()] + "\n" + body[legacy_match.end() :]).strip()
+
+        body = _unescape_content_from_markdown(body)
 
         resolved_thinking = _normalize_thinking_level(
             current_msg_meta.get("thinking_level") or ("medium" if thinking_content else "none")
@@ -293,52 +441,55 @@ def parse_chat_file_content(content: str, filename: str = "") -> Dict[str, Any]:
             "worked_ms": _safe_nonneg_int(current_msg_meta.get("worked_ms")),
             "tool_trace": msg_trace,
         }
-        if isinstance(current_msg_meta.get("created_at"), (int, float)):
+        if isinstance(current_msg_meta.get("created_at"), (int, float)) and type(current_msg_meta.get("created_at")) is not bool:
             msg_entry["created_at"] = float(current_msg_meta["created_at"])
         messages.append(msg_entry)
 
-    header_re = re.compile(r"^###\s+(User|System|Assistant(?:\s*\((.+)\))?)\s*$", re.IGNORECASE)
+    header_re = re.compile(r"^###\s+(User|System|Assistant(?:\s*\((.*)\))?)\s*$", re.IGNORECASE)
     sys_start_re = re.compile(r"^>\s*\*\*System Prompt:\*\*\s*(.*)$")
 
     for idx, line in enumerate(raw_lines):
         stripped = line.strip()
 
-        fence_match = re.match(r"^(`{3,}|~{3,})", stripped)
-        if fence_match and not in_delimited_thought:
-            f_str = fence_match.group(1)
+        if not in_delimited_thought:
             if not in_fence_char:
-                if _has_closing_fence(raw_lines, idx, f_str[0], len(f_str)):
-                    in_fence_char = f_str[0]
-                    in_fence_len = len(f_str)
-            elif f_str[0] == in_fence_char and len(f_str) >= in_fence_len and stripped == f_str:
-                in_fence_char = ""
-                in_fence_len = 0
+                f_str = _is_opening_fence(stripped)
+                if f_str:
+                    max_avail = max_bt_ahead[idx] if f_str[0] == "`" else max_td_ahead[idx]
+                    if max_avail >= len(f_str):
+                        in_fence_char = f_str[0]
+                        in_fence_len = len(f_str)
+            else:
+                fence_match = re.match(r"^(`{3,}|~{3,})", stripped)
+                if fence_match and fence_match.group(1)[0] == in_fence_char and len(fence_match.group(1)) >= in_fence_len and stripped == fence_match.group(1):
+                    in_fence_char = ""
+                    in_fence_len = 0
 
         if not in_fence_char:
-            if not in_delimited_thought and "<!-- chatint-thought-start -->" in stripped.lower():
-                if _has_closing_marker(raw_lines, idx, "<!-- chatint-thought-end -->"):
-                    in_delimited_thought = True
-            if in_delimited_thought and "<!-- chatint-thought-end -->" in stripped.lower():
-                if current_role is not None:
+            if current_role is not None:
+                if not in_delimited_thought and "<!-- chatint-thought-start -->" in stripped.lower():
+                    if idx <= last_thought_end:
+                        in_delimited_thought = True
+                if in_delimited_thought and "<!-- chatint-thought-end -->" in stripped.lower():
                     current_body_lines.append(line)
-                in_delimited_thought = False
-                continue
-
-            if not in_delimited_thought:
-                if not in_legacy_details and re.search(
-                    r"<details>\s*<summary>\s*Thought Process\s*</summary>", line, re.IGNORECASE
-                ):
-                    if _has_closing_marker(raw_lines, idx, "</details>"):
-                        in_legacy_details = True
-                if in_legacy_details and "</details>" in line.lower():
-                    if current_role is not None:
-                        current_body_lines.append(line)
-                    in_legacy_details = False
+                    in_delimited_thought = False
                     continue
+
+                if not in_delimited_thought:
+                    if not in_legacy_details and re.search(
+                        r"<details>\s*<summary>\s*Thought Process\s*</summary>", line, re.IGNORECASE
+                    ):
+                        if idx <= last_details_end:
+                            in_legacy_details = True
+                    if in_legacy_details and "</details>" in line.lower():
+                        current_body_lines.append(line)
+                        in_legacy_details = False
+                        continue
 
             if current_role is None:
                 cm_match = _CONV_META_RE.match(stripped)
                 if cm_match:
+                    has_conv_meta = True
                     try:
                         parsed_cm = json.loads(cm_match.group(1))
                         if isinstance(parsed_cm, dict):
@@ -346,14 +497,12 @@ def parse_chat_file_content(content: str, filename: str = "") -> Dict[str, Any]:
                             if parsed_cm.get("workspace_dir"):
                                 conv_workspace_dir = str(parsed_cm["workspace_dir"]).strip()
                             if parsed_cm.get("agent_mode"):
-                                conv_agent_mode = (
-                                    "auto" if str(parsed_cm["agent_mode"]).strip().lower() == "auto" else "manual"
-                                )
+                                conv_agent_mode = _normalize_agent_mode(parsed_cm["agent_mode"])
                             if isinstance(parsed_cm.get("is_auto_named"), bool):
                                 conv_is_auto_named = parsed_cm["is_auto_named"]
-                            if isinstance(parsed_cm.get("created_at"), (int, float)):
+                            if isinstance(parsed_cm.get("created_at"), (int, float)) and type(parsed_cm.get("created_at")) is not bool:
                                 conv_created_at = float(parsed_cm["created_at"])
-                            if isinstance(parsed_cm.get("updated_at"), (int, float)):
+                            if isinstance(parsed_cm.get("updated_at"), (int, float)) and type(parsed_cm.get("updated_at")) is not bool:
                                 conv_updated_at = float(parsed_cm["updated_at"])
                             if isinstance(parsed_cm.get("token_stats"), dict):
                                 conv_token_stats = parsed_cm["token_stats"]
@@ -422,7 +571,7 @@ def parse_chat_file_content(content: str, filename: str = "") -> Dict[str, Any]:
         title = (Path(filename).stem if filename else "") or "Imported Chat"
     system_prompt = "\n".join(system_lines).strip()
 
-    if not messages:
+    if not messages and not has_conv_meta:
         messages.append({
             "role": "user",
             "content": content_str,

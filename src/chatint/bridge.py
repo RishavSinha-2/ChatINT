@@ -9,7 +9,7 @@ import re
 import subprocess
 import sys
 import threading
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 import urllib.parse
 import urllib.request
 import uuid
@@ -17,6 +17,11 @@ import webbrowser
 
 import webview
 
+from chatint.catalog import (
+    clamp_max_context as _clamp_max_context,
+    normalize_agent_mode as _normalize_agent_mode,
+    normalize_thinking_level as _normalize_thinking_level,
+)
 from chatint.client_manager import (
     BackgroundModelSyncer,
     ClientManager,
@@ -29,9 +34,9 @@ from chatint.db import (
     create_conversation,
     delete_conversation,
     delete_messages_from,
-    delete_provider as db_delete_provider,
     duplicate_conversation as db_duplicate_conversation,
     get_api_key_from_env,
+    get_app_setting,
     get_app_settings,
     get_conv_db_size_bytes,
     get_conversation,
@@ -48,7 +53,9 @@ from chatint.db import (
     is_valid_provider_name,
     mask_api_key,
     message_exists,
+    preview_message_file_reversal,
     resolve_message_id,
+    rewind_conversation_to_message,
     save_app_settings,
     save_providers,
     save_tabs_state,
@@ -65,16 +72,13 @@ from chatint.services.import_export import (
 from chatint.streamer import StreamManager, stream_chat_completion
 
 _logger = get_logger("chatint.bridge")
-_VALID_THINKING_LEVELS = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
 
 PUBLIC_RPC_METHODS: tuple[str, ...] = (
-    "return_to_chat",
     "open_external_url",
     "open_logs_folder",
     "get_pending_events",
     "get_initial_data",
     "add_provider",
-    "delete_provider",
     "get_provider_api_key",
     "get_conversation_token_stats",
     "get_storage_summary",
@@ -93,29 +97,15 @@ PUBLIC_RPC_METHODS: tuple[str, ...] = (
     "export_conversation",
     "save_tabs_state",
     "send_message",
+    "preview_file_reversal",
     "regenerate_message",
     "edit_message",
     "stop_streaming",
     "select_workspace_folder",
     "resolve_tool_approval",
+    "get_global_agents_md",
+    "save_global_agents_md",
 )
-
-
-def _clamp_max_context(value: Any, default: int = 30) -> int:
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError):
-        return default
-    return max(1, min(500, parsed))
-
-
-def _normalize_thinking_level(level: Any) -> str:
-    val = str(level or "none").strip().lower()
-    return val if val in _VALID_THINKING_LEVELS else "none"
-
-
-def _normalize_agent_mode(mode: Any) -> str:
-    return "auto" if str(mode or "manual").strip().lower() == "auto" else "manual"
 
 
 def _validate_workspace_dir(raw_ws: Any) -> tuple[str, Optional[str]]:
@@ -158,14 +148,20 @@ def _format_tool_trace_summary(tool_trace: Any) -> str:
 
 def _normalize_file_uri_key(url: str) -> str:
     parsed = urllib.parse.urlparse((url or "").strip())
-    raw_path = urllib.parse.unquote(parsed.path or "")
+    netloc = (parsed.netloc or "").strip().lower()
+    raw_path = parsed.path or ""
+    if netloc and netloc != "localhost":
+        unquoted = urllib.parse.unquote(raw_path).replace("\\", "/")
+        norm = re.sub(r"^/+([a-zA-Z]:/)", r"\1", unquoted)
+        return f"//{netloc}/{norm.lstrip('/')}".rstrip("/").lower()
     try:
         fs_path = Path(urllib.request.url2pathname(raw_path))
         if fs_path.exists():
             return str(fs_path.resolve()).replace("\\", "/").lower()
     except Exception:
         pass
-    norm = re.sub(r"^/+([a-zA-Z]:/)", r"\1", raw_path.replace("\\", "/"))
+    unquoted = urllib.parse.unquote(raw_path)
+    norm = re.sub(r"^/+([a-zA-Z]:/)", r"\1", unquoted.replace("\\", "/"))
     return norm.rstrip("/").lower()
 
 
@@ -213,42 +209,73 @@ def _guarded_rpc(fn):
     return wrapper
 
 
+class _OriginPermissionError(PermissionError):
+    """Raised strictly by RPC origin checks so unhandled OS PermissionErrors serialize cleanly."""
+
+
+class _SealedEndpoint:
+    """Callable RPC endpoint wrapper that blocks all attribute traversal (`__func__`, `__globals__`, `__class__`)."""
+
+    __slots__ = ("_fn",)
+
+    def __init__(self, fn: Callable[..., Any]) -> None:
+        object.__setattr__(self, "_fn", fn)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return object.__getattribute__(self, "_fn")(*args, **kwargs)
+
+    def __getattribute__(self, name: str) -> Any:
+        raise AttributeError(f"RPC endpoint attribute '{name}' is not exposed.")
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("RPC endpoint is immutable.")
+
+    def __dir__(self) -> List[str]:
+        return []
+
+
+def _make_rpc_wrapper(bridge: DesktopBridge, method_name: str) -> Callable[..., Any]:
+    target_unbound = getattr(DesktopBridge, method_name)
+
+    def _rpc_endpoint(*args: Any, **kwargs: Any) -> Any:
+        try:
+            raw = getattr(bridge, method_name)(*args, **kwargs)
+            return wrap_rpc_envelope(raw)
+        except _OriginPermissionError:
+            raise
+        except Exception as exc:
+            _logger.warning("RPC error in %s: %s", method_name, exc)
+            return {"ok": False, "data": None, "error": str(exc)}
+
+    _rpc_endpoint.__name__ = method_name
+    _rpc_endpoint.__doc__ = getattr(target_unbound, "__doc__", None)
+    return _rpc_endpoint
+
+
+def make_exposed_rpc_functions(bridge: DesktopBridge) -> List[Callable[..., Any]]:
+    """Build exact-name wrapped RPC callables for `window.expose(...)`."""
+    return [_make_rpc_wrapper(bridge, m_name) for m_name in PUBLIC_RPC_METHODS]
+
+
 def make_public_bridge_api(bridge: DesktopBridge) -> Any:
     """
     Build a sealed JS-facing RPC object exposing ONLY whitelisted `PUBLIC_RPC_METHODS`.
     - Contains zero instance attributes (`__slots__ = ()`), closing over `bridge` in function cells.
-    - Blocks attribute traversal (`__getattribute__` whitelist) so `pywebview`'s `get_nested_attribute`
-      cannot reach `attach_window`, `set_origin_trusted`, `push_event`, `_window`, or dunder internals.
+    - Blocks attribute traversal (`__getattribute__` whitelist + `_SealedEndpoint`) so `pywebview`'s
+      `get_nested_attribute` cannot reach `attach_window`, `__func__`, `__globals__`, `__class__`, or dunder internals.
     - Wraps every RPC response in a uniform `{"ok": bool, "data": ..., "error": Optional[str]}` DTO.
     """
-    allowed_set = frozenset(PUBLIC_RPC_METHODS)
+    endpoints: Dict[str, _SealedEndpoint] = {
+        m_name: _SealedEndpoint(_make_rpc_wrapper(bridge, m_name)) for m_name in PUBLIC_RPC_METHODS
+    }
     namespace: Dict[str, Any] = {"__slots__": ()}
-
-    def _make_endpoint(method_name: str):
-        target_unbound = getattr(DesktopBridge, method_name)
-
-        @functools.wraps(target_unbound)
-        def _rpc_endpoint(self, *args, **kwargs):
-            try:
-                raw = getattr(bridge, method_name)(*args, **kwargs)
-                return wrap_rpc_envelope(raw)
-            except PermissionError:
-                raise
-            except Exception as exc:
-                _logger.warning("RPC error in %s: %s", method_name, exc)
-                return {"ok": False, "data": None, "error": str(exc)}
-
-        return _rpc_endpoint
-
-    for m_name in PUBLIC_RPC_METHODS:
-        namespace[m_name] = _make_endpoint(m_name)
 
     def _dir(self) -> List[str]:
         return list(PUBLIC_RPC_METHODS)
 
     def _getattribute(self, name: str) -> Any:
-        if name in allowed_set or name == "__class__":
-            return object.__getattribute__(self, name)
+        if name in endpoints:
+            return endpoints[name]
         raise AttributeError(f"RPC attribute '{name}' is not exposed.")
 
     namespace["__dir__"] = _dir
@@ -302,12 +329,23 @@ class DesktopBridge:
         self._tabs_lock = threading.Lock()
         self._latest_tabs_state: Optional[Dict[str, Any]] = None
         self._tabs_state_dirty: bool = False
+        self._tabs_seq: int = 0
+
+    def _get_active_window(self) -> Optional[Any]:
+        win = getattr(self, "_window", None)
+        if win is None and webview.windows:
+            win = webview.windows[0]
+        return win
 
     def as_public_api(self) -> Any:
         """Return the sealed `PublicBridgeApi` instance safe to pass to `webview.create_window(js_api=...)`."""
         if self._public_api is None:
             self._public_api = make_public_bridge_api(self)
         return self._public_api
+
+    def as_exposed_rpc_functions(self) -> List[Callable[..., Any]]:
+        """Return exact-name RPC callables for `window.expose(...)`."""
+        return make_exposed_rpc_functions(self)
 
     def _attach_window(
         self,
@@ -382,23 +420,15 @@ class DesktopBridge:
     def _require_trusted_origin(self) -> None:
         if self._window is None:
             if self._window_ever_attached or not self._allow_headless_rpc:
-                raise PermissionError("Blocked RPC call: window not attached.")
+                raise _OriginPermissionError("Blocked RPC call: window not attached.")
             return
         if not self._origin_trusted:
-            raise PermissionError("Blocked RPC call from untrusted window state.")
+            raise _OriginPermissionError("Blocked RPC call from untrusted window state.")
         current_url = read_window_current_url(self._window)
         # Fail CLOSED on empty/missing URL or origin mismatch (fixes C1 fail-open bug)
         if not current_url or not self._is_url_trusted(current_url):
             _logger.warning("Blocked RPC from untrusted or empty URL: %r", current_url)
-            raise PermissionError("Blocked RPC call from untrusted origin.")
-
-    @_guarded_rpc
-    def return_to_chat(self) -> Dict[str, Any]:
-        """Navigate the main WebView window back to the local ChatInt UI."""
-        if self._window and self._index_url:
-            threading.Timer(0.05, self._window.load_url, args=(self._index_url,)).start()
-            return {"success": True}
-        return {"success": False, "error": "Window not attached"}
+            raise _OriginPermissionError("Blocked RPC call from untrusted origin.")
 
     @_guarded_rpc
     def open_external_url(self, url: str = "") -> Dict[str, Any]:
@@ -471,8 +501,7 @@ class DesktopBridge:
     def _build_context_messages(conv: Dict[str, Any]) -> List[Dict[str, str]]:
         system_prompt = (conv.get("system_prompt") or "").strip()
         if not system_prompt:
-            settings = get_app_settings()
-            system_prompt = (settings.get("global_system_prompt") or "").strip()
+            system_prompt = (get_app_setting("global_system_prompt", "") or "").strip()
 
         max_context = _clamp_max_context(conv.get("max_context_messages", 30), default=30)
         all_msgs = [
@@ -481,6 +510,7 @@ class DesktopBridge:
             if m.get("role") != "assistant"
             or (m.get("content") or "").strip()
             or (m.get("thinking_content") or "").strip()
+            or bool(m.get("tool_trace"))
         ]
 
         history = all_msgs[-max_context:] if max_context > 0 else all_msgs
@@ -494,8 +524,10 @@ class DesktopBridge:
         for m in history:
             role = m.get("role", "user")
             raw_content = m.get("content", "")
-            content = raw_content if (raw_content or "").strip() else ("[Response stopped]" if role == "assistant" else "")
-            if role == "assistant" and m.get("tool_trace"):
+            has_text = bool((raw_content or "").strip())
+            has_trace = role == "assistant" and bool(m.get("tool_trace"))
+            content = raw_content if has_text else ("" if has_trace else ("[Response stopped]" if role == "assistant" else ""))
+            if has_trace:
                 trace_note = _format_tool_trace_summary(m.get("tool_trace"))
                 if trace_note:
                     content = f"{content}\n\n{trace_note}" if content else trace_note
@@ -547,6 +579,11 @@ class DesktopBridge:
                 "error": f"Duplicate provider name '{pname}'. No two providers can share the same name.",
             }
         new_id = str(provider.get("id") or f"provider_{uuid.uuid4().hex[:10]}").strip()
+        if not new_id or any((p.get("id") or "").strip().lower() == new_id.lower() for p in providers):
+            return {
+                "success": False,
+                "error": f"Duplicate or invalid provider id '{new_id}'.",
+            }
         clean_entry = {
             "id": new_id,
             "name": pname,
@@ -558,11 +595,6 @@ class DesktopBridge:
         providers.append(clean_entry)
         save_providers(providers)
         BackgroundModelSyncer.start_background_sync(self, provider_ids=[new_id])
-        return {"success": True, "providers": get_providers()}
-
-    @_guarded_rpc
-    def delete_provider(self, provider_id: str) -> Dict[str, Any]:
-        db_delete_provider(provider_id)
         return {"success": True, "providers": get_providers()}
 
     @_guarded_rpc
@@ -599,9 +631,14 @@ class DesktopBridge:
         old_by_id = {p["id"]: p for p in old_providers}
 
         seen_names = set()
+        seen_ids = set()
         for p in providers:
-            if not isinstance(p, dict) or not p.get("id"):
+            if not isinstance(p, dict) or not str(p.get("id") or "").strip():
                 return {"success": False, "error": "Invalid provider entry."}
+            pid_norm = str(p.get("id")).strip().lower()
+            if pid_norm in seen_ids:
+                return {"success": False, "error": f"Duplicate provider id '{p.get('id')}'."}
+            seen_ids.add(pid_norm)
             pname = (p.get("name") or "").strip()
             if not is_valid_provider_name(pname):
                 return {
@@ -640,7 +677,7 @@ class DesktopBridge:
                 new_origin = normalize_endpoint_origin(new_url, pid)
                 if old_origin != new_origin and not has_new_typed_key and not is_clearing_key:
                     saved_secret = get_api_key_from_env(old_p.get("name", ""))
-                    if is_saved_secret_non_placeholder(saved_secret) and not is_loopback_endpoint(new_url):
+                    if is_saved_secret_non_placeholder(saved_secret):
                         return {
                             "success": False,
                             "error": (
@@ -722,6 +759,9 @@ class DesktopBridge:
         workspace_dir: str = "",
         agent_mode: str = "manual",
     ) -> Dict[str, Any]:
+        quota_err = check_storage_quota(conv_id="__new__")
+        if quota_err:
+            return {"error": quota_err, "quota_exceeded": True}
         valid_ws, _ws_err = _validate_workspace_dir(workspace_dir)
         return create_conversation(
             title=title,
@@ -747,7 +787,7 @@ class DesktopBridge:
     @_guarded_rpc
     def duplicate_conversation(self, conv_id: str) -> Dict[str, Any]:
         src_bytes = get_conv_db_size_bytes(conv_id)
-        quota_err = check_storage_quota(additional_bytes=src_bytes)
+        quota_err = check_storage_quota(conv_id="__new__", additional_bytes=src_bytes)
         if quota_err:
             return {"error": quota_err, "quota_exceeded": True}
         conv = db_duplicate_conversation(conv_id)
@@ -757,9 +797,9 @@ class DesktopBridge:
 
     @_guarded_rpc
     def open_import_chat_dialog(self) -> Dict[str, Any]:
-        if webview.windows:
+        win = self._get_active_window()
+        if win is not None:
             try:
-                win = webview.windows[0]
                 dialog_type = getattr(webview, "FileDialog", None)
                 open_mode = dialog_type.OPEN if dialog_type and hasattr(dialog_type, "OPEN") else webview.OPEN_DIALOG
                 file_types = (
@@ -778,7 +818,7 @@ class DesktopBridge:
 
                 p = Path(str(selected))
                 content = read_chat_file_safely(p)
-                quota_err = check_storage_quota(additional_bytes=len(content.encode("utf-8", errors="ignore")))
+                quota_err = check_storage_quota(conv_id="__new__", additional_bytes=len(content.encode("utf-8", errors="ignore")))
                 if quota_err:
                     return {"error": quota_err, "quota_exceeded": True}
                 parsed = parse_chat_file_content(content, filename=p.name)
@@ -803,7 +843,10 @@ class DesktopBridge:
     @_guarded_rpc
     def import_conversation_content(self, content: str, filename: str = "") -> Dict[str, Any]:
         try:
-            quota_err = check_storage_quota(additional_bytes=len((content or "").encode("utf-8", errors="ignore")))
+            quota_err = check_storage_quota(
+                conv_id="__new__",
+                additional_bytes=len((content or "").encode("utf-8", errors="ignore")),
+            )
             if quota_err:
                 return {"error": quota_err, "quota_exceeded": True}
             parsed = parse_chat_file_content(content, filename=filename)
@@ -849,8 +892,7 @@ class DesktopBridge:
 
     @_guarded_rpc
     def delete_conversation(self, conv_id: str, only_if_empty: bool = False) -> Dict[str, Any]:
-        if not only_if_empty:
-            StreamManager.abort_conversation(conv_id)
+        StreamManager.abort_conversation(conv_id, wait_timeout=4.0)
         deleted = delete_conversation(conv_id, only_if_empty=bool(only_if_empty))
         return {"success": True, "deleted": deleted}
 
@@ -873,9 +915,9 @@ class DesktopBridge:
         safe_title = re.sub(r"\s+", "_", safe_title)[:48] or f"conversation_{conv_id[:8]}"
         default_filename = f"{safe_title}.{ext}"
 
-        if webview.windows:
+        win = self._get_active_window()
+        if win is not None:
             try:
-                win = webview.windows[0]
                 dialog_type = getattr(webview, "FileDialog", None)
                 save_mode = dialog_type.SAVE if dialog_type and hasattr(dialog_type, "SAVE") else webview.SAVE_DIALOG
                 save_path = win.create_file_dialog(
@@ -891,8 +933,8 @@ class DesktopBridge:
                     save_path = save_path[0]
 
                 target_path = Path(str(save_path))
-                if not target_path.suffix:
-                    target_path = target_path.with_suffix(f".{ext}")
+                if target_path.suffix.lower() not in (f".{ext}", ".json", ".md", ".markdown"):
+                    target_path = Path(f"{target_path}.{ext}")
 
                 target_path.write_text(content, encoding="utf-8")
                 return {
@@ -909,21 +951,26 @@ class DesktopBridge:
     def save_tabs_state(self, tabs_state: Dict[str, Any]) -> Dict[str, Any]:
         if isinstance(tabs_state, dict):
             with self._tabs_lock:
+                self._tabs_seq += 1
+                seq = self._tabs_seq
                 self._latest_tabs_state = tabs_state
                 self._tabs_state_dirty = True
-            save_tabs_state(tabs_state)
-            with self._tabs_lock:
-                self._tabs_state_dirty = False
+                save_tabs_state(tabs_state)
+                if self._tabs_seq == seq:
+                    self._tabs_state_dirty = False
         return {"success": True}
 
     def flush_tabs_state(self) -> None:
         """Persist any cached dirty tab state synchronously during native window closing (fixes L3)."""
         with self._tabs_lock:
             pending = self._latest_tabs_state if self._tabs_state_dirty else None
-            self._tabs_state_dirty = False
-        if pending is not None:
+            seq = self._tabs_seq
+            if pending is None:
+                return
             try:
                 save_tabs_state(pending)
+                if self._tabs_seq == seq:
+                    self._tabs_state_dirty = False
             except Exception as exc:
                 _logger.warning("Failed flushing tab state on close: %s", exc)
 
@@ -969,7 +1016,7 @@ class DesktopBridge:
         workspace_dir: Optional[str] = None,
         agent_mode: Optional[str] = None,
     ) -> Optional[str]:
-        conv = get_conversation(conversation_id)
+        conv = get_conversation(conversation_id, include_token_stats=False)
         if not conv:
             return None
         sid = (str(stream_id or "").strip()) or str(uuid.uuid4())
@@ -977,7 +1024,7 @@ class DesktopBridge:
         resolved_ws, resolved_mode = self._resolve_stream_agent_config(conv, workspace_dir, agent_mode)
         StreamManager.register_stream(tab_id, stream_id=sid, conversation_id=conversation_id)
         context_msgs = self._build_context_messages(conv)
-        threading.Thread(
+        worker = threading.Thread(
             target=stream_chat_completion,
             kwargs={
                 "bridge": self,
@@ -994,7 +1041,9 @@ class DesktopBridge:
                 "agent_mode": resolved_mode,
             },
             daemon=True,
-        ).start()
+        )
+        StreamManager.mark_stream_thread(sid, worker)
+        worker.start()
         return sid
 
     @_guarded_rpc
@@ -1021,20 +1070,22 @@ class DesktopBridge:
             return {"error": "Please select a provider and model before sending."}
 
         valid_explicit_ws, ws_err = _validate_workspace_dir(workspace_dir)
-        if ws_err:
+        if ws_err and agent_enabled:
             return {"error": ws_err}
+        ws_to_apply = valid_explicit_ws if (workspace_dir is not None and not ws_err) else None
 
         clean_thinking = _normalize_thinking_level(thinking_level)
         clamped_ctx = _clamp_max_context(max_context_messages, default=30)
 
-        conv = get_conversation(conversation_id) if conversation_id else None
-        quota_err = check_storage_quota(conv_id=conv["id"] if conv else None)
+        conv = get_conversation(conversation_id, include_token_stats=False) if conversation_id else None
+        payload_bytes = len((content or "").encode("utf-8", errors="ignore"))
+        quota_err = check_storage_quota(conv_id=conv["id"] if conv else "__new__", additional_bytes=payload_bytes)
         if quota_err:
             return {"error": quota_err, "quota_exceeded": True}
 
         if not conv:
             init_mode = _normalize_agent_mode(
-                agent_mode if (agent_mode is not None and str(agent_mode).strip()) else get_app_settings().get("default_agent_mode", "manual")
+                agent_mode if (agent_mode is not None and str(agent_mode).strip()) else get_app_setting("default_agent_mode", "manual")
             )
             conv = create_conversation(
                 title=title or "New Chat",
@@ -1049,8 +1100,8 @@ class DesktopBridge:
                 update_conversation(conversation_id, title=title.strip())
             if system_prompt and not conv.get("system_prompt"):
                 update_conversation(conversation_id, system_prompt=system_prompt)
-            if workspace_dir is not None and valid_explicit_ws != (conv.get("workspace_dir") or ""):
-                update_conversation(conversation_id, workspace_dir=valid_explicit_ws)
+            if ws_to_apply is not None and ws_to_apply != (conv.get("workspace_dir") or ""):
+                update_conversation(conversation_id, workspace_dir=ws_to_apply)
             if agent_mode is not None and str(agent_mode).strip():
                 norm_mode = _normalize_agent_mode(agent_mode)
                 if norm_mode != conv.get("agent_mode"):
@@ -1076,13 +1127,27 @@ class DesktopBridge:
             web_search_enabled,
             stream_id=stream_id,
             agent_enabled=bool(agent_enabled),
-            workspace_dir=valid_explicit_ws if workspace_dir is not None else None,
+            workspace_dir=ws_to_apply,
             agent_mode=agent_mode,
         )
         if not active_sid:
             return {"error": "Conversation not found"}
 
         return {"user_message": user_msg, "conversation_id": conversation_id, "stream_id": active_sid}
+
+    @_guarded_rpc
+    def preview_file_reversal(
+        self,
+        conversation_id: str,
+        message_id: str,
+        include_self: bool = True,
+    ) -> Dict[str, Any]:
+        """Inspect reversible bottom-up workspace file changes at or below a message."""
+        clean_cid = (conversation_id or "").strip()
+        clean_mid = (message_id or "").strip()
+        if not clean_cid or not clean_mid:
+            return {"has_changes": False, "op_count": 0, "files": [], "deleted_message_count": 0}
+        return preview_message_file_reversal(clean_cid, clean_mid, include_self=bool(include_self))
 
     @_guarded_rpc
     def regenerate_message(
@@ -1098,8 +1163,9 @@ class DesktopBridge:
         agent_enabled: bool = False,
         workspace_dir: Optional[str] = None,
         agent_mode: Optional[str] = None,
+        file_reversal_mode: str = "keep",
     ) -> Dict[str, Any]:
-        """Validate provider & abort active streams BEFORE deleting downstream messages (fixes NEW-H3)."""
+        """Validate provider & message, abort active streams, optionally revert files bottom-up, then regenerate."""
         clean_message_id = (message_id or "").strip()
         if not clean_message_id:
             return {"error": "Message ID is required."}
@@ -1110,19 +1176,35 @@ class DesktopBridge:
             return {"error": "Please select a provider and model before regenerating."}
 
         valid_explicit_ws, ws_err = _validate_workspace_dir(workspace_dir)
-        if ws_err:
+        if ws_err and agent_enabled:
             return {"error": ws_err}
+        ws_to_apply = valid_explicit_ws if (workspace_dir is not None and not ws_err) else None
 
-        if not conversation_id or not get_conversation(conversation_id):
-            return {"error": "Conversation not found"}
+        if not conversation_id or not message_exists(conversation_id, clean_message_id):
+            return {"error": "Conversation or message not found"}
+
+        quota_err = check_storage_quota(conv_id=None)
+        if quota_err:
+            return {"error": quota_err, "quota_exceeded": True}
 
         prov_err = ClientManager.validate_provider_ready(clean_provider)
         if prov_err:
             return {"error": prov_err}
 
-        StreamManager.abort_conversation(conversation_id)
+        StreamManager.abort_conversation(conversation_id, wait_timeout=4.0)
         clean_thinking = _normalize_thinking_level(thinking_level)
-        delete_messages_from(conversation_id, clean_message_id, include_self=True)
+        revert_files = str(file_reversal_mode or "keep").strip().lower() == "revert"
+        rewind = rewind_conversation_to_message(
+            conversation_id,
+            clean_message_id,
+            include_self=True,
+            revert_files=revert_files,
+        )
+        if not rewind.get("ok"):
+            return {
+                "error": rewind.get("error") or "Failed to revert workspace files.",
+                "file_reversal_error": True,
+            }
         active_sid = self._start_stream(
             tab_id,
             conversation_id,
@@ -1132,12 +1214,18 @@ class DesktopBridge:
             web_search_enabled,
             stream_id=stream_id,
             agent_enabled=bool(agent_enabled),
-            workspace_dir=valid_explicit_ws if workspace_dir is not None else None,
+            workspace_dir=ws_to_apply,
             agent_mode=agent_mode,
         )
         if not active_sid:
             return {"error": "Conversation not found"}
-        return {"success": True, "stream_id": active_sid, "token_stats": get_token_stats(conversation_id)}
+        return {
+            "success": True,
+            "message_id": rewind.get("message_id") or clean_message_id,
+            "stream_id": active_sid,
+            "token_stats": get_token_stats(conversation_id),
+            "reverted_ops": int(rewind.get("reverted_ops") or 0),
+        }
 
     @_guarded_rpc
     def edit_message(
@@ -1154,36 +1242,52 @@ class DesktopBridge:
         agent_enabled: bool = False,
         workspace_dir: Optional[str] = None,
         agent_mode: Optional[str] = None,
+        file_reversal_mode: str = "keep",
     ) -> Dict[str, Any]:
-        """Validate message & provider readiness and abort active streams BEFORE mutating SQLite (fixes NEW-H3)."""
+        """Validate message & provider readiness, abort streams, optionally revert files bottom-up, and edit."""
         clean_provider = (provider_id or "").strip()
         clean_model = (model_id or "").strip()
         if not clean_provider or not clean_model:
             return {"error": "Please select a provider and model before sending."}
 
         valid_explicit_ws, ws_err = _validate_workspace_dir(workspace_dir)
-        if ws_err:
+        if ws_err and agent_enabled:
             return {"error": ws_err}
+        ws_to_apply = valid_explicit_ws if (workspace_dir is not None and not ws_err) else None
 
         clean_thinking = _normalize_thinking_level(thinking_level)
         message_id = resolve_message_id(conversation_id, message_id)
         if not message_id or not message_exists(conversation_id, message_id):
             return {"error": "Message not found"}
 
+        edit_bytes = len((new_content or "").encode("utf-8", errors="ignore"))
+        quota_err = check_storage_quota(conv_id="__new__", additional_bytes=edit_bytes)
+        if quota_err:
+            return {"error": quota_err, "quota_exceeded": True}
+
         prov_err = ClientManager.validate_provider_ready(clean_provider)
         if prov_err:
             return {"error": prov_err}
 
-        StreamManager.abort_conversation(conversation_id)
-        delete_messages_from(conversation_id, message_id, include_self=False)
-        update_message(
+        StreamManager.abort_conversation(conversation_id, wait_timeout=4.0)
+        revert_files = str(file_reversal_mode or "keep").strip().lower() == "revert"
+        rewind = rewind_conversation_to_message(
+            conversation_id,
             message_id,
-            conversation_id=conversation_id,
-            content=new_content,
-            provider_id=clean_provider,
-            model_id=clean_model,
-            thinking_level=clean_thinking,
+            include_self=False,
+            revert_files=revert_files,
+            update_fields={
+                "content": new_content,
+                "provider_id": clean_provider,
+                "model_id": clean_model,
+                "thinking_level": clean_thinking,
+            },
         )
+        if not rewind.get("ok"):
+            return {
+                "error": rewind.get("error") or "Failed to revert workspace files.",
+                "file_reversal_error": True,
+            }
 
         active_sid = self._start_stream(
             tab_id,
@@ -1194,12 +1298,18 @@ class DesktopBridge:
             web_search_enabled,
             stream_id=stream_id,
             agent_enabled=bool(agent_enabled),
-            workspace_dir=valid_explicit_ws if workspace_dir is not None else None,
+            workspace_dir=ws_to_apply,
             agent_mode=agent_mode,
         )
         if not active_sid:
             return {"error": "Conversation not found"}
-        return {"success": True, "stream_id": active_sid, "token_stats": get_token_stats(conversation_id)}
+        return {
+            "success": True,
+            "message_id": rewind.get("message_id") or message_id,
+            "stream_id": active_sid,
+            "token_stats": get_token_stats(conversation_id),
+            "reverted_ops": int(rewind.get("reverted_ops") or 0),
+        }
 
     @_guarded_rpc
     def stop_streaming(self, tab_id: str, stream_id: Optional[str] = None) -> Dict[str, Any]:
@@ -1241,6 +1351,23 @@ class DesktopBridge:
         approval_id: str,
         decision: str,
     ) -> Dict[str, Any]:
-        """Resolve an active Manual-mode file write/edit prompt for the running stream."""
+        """Resolve an active tool approval prompt for the running stream."""
         ok = StreamManager.resolve_approval(stream_id, approval_id, decision)
         return {"success": bool(ok), "decision": decision}
+
+    @_guarded_rpc
+    def get_global_agents_md(self) -> Dict[str, Any]:
+        """Read global `data/AGENTS.md` content and resolved path for Settings UI."""
+        from chatint.services.agents_md import read_global_agents_md
+
+        return read_global_agents_md()
+
+    @_guarded_rpc
+    def save_global_agents_md(self, content: str) -> Dict[str, Any]:
+        """Atomically save global `data/AGENTS.md` from Settings UI."""
+        from chatint.services.agents_md import write_global_agents_md
+
+        try:
+            return write_global_agents_md(content)
+        except ValueError as exc:
+            return {"error": str(exc)}
