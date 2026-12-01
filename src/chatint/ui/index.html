@@ -32,7 +32,10 @@
       <div class="sidebar-search">
         <div class="search-input-box">
           <i data-lucide="search" style="width: 14px; height: 14px; opacity: 0.7;"></i>
-          <input type="text" id="conv-search-input" placeholder="Search chats...">
+          <input type="text" id="conv-search-input" placeholder="Search chats..." aria-label="Search chats">
+          <button type="button" id="conv-search-clear-btn" class="search-clear-btn" title="Clear search" aria-label="Clear search" style="display: none;">
+            <i data-lucide="x" style="width: 12px; height: 12px;"></i>
+          </button>
         </div>
       </div>
 
@@ -94,12 +97,12 @@
   <!-- Settings Modal (Ctrl+,) -->
   <div class="modal-overlay" id="settings-modal" role="dialog" aria-modal="true" aria-label="Settings">
     <div class="modal-card">
-      <div class="modal-header">
+        <div class="modal-header">
         <div style="display: flex; align-items: center; gap: 8px;">
           <i data-lucide="settings" style="width: 18px; height: 18px; color: var(--accent-color);"></i>
           <span class="modal-title">Settings</span>
         </div>
-        <button class="icon-btn close-modal-btn">
+        <button type="button" class="icon-btn close-modal-btn" aria-label="Close Settings">
           <i data-lucide="x" style="width: 16px; height: 16px;"></i>
         </button>
       </div>
@@ -129,32 +132,32 @@
     <div class="modal-card" style="width: 500px;">
       <div class="modal-header">
         <span class="modal-title">Conversation Settings</span>
-        <button class="icon-btn close-conv-settings-btn">
+        <button type="button" class="icon-btn close-conv-settings-btn" aria-label="Close Conversation Settings">
           <i data-lucide="x" style="width: 16px; height: 16px;"></i>
         </button>
       </div>
       <div class="modal-body">
         <div class="settings-group">
-          <label class="settings-label">Conversation Title</label>
+          <label class="settings-label" for="conv-title-input">Conversation Title</label>
           <input type="text" class="settings-input" id="conv-title-input">
         </div>
 
         <div class="settings-group">
-          <label class="settings-label">Custom System Prompt (Per-Chat Override)</label>
+          <label class="settings-label" for="conv-system-prompt-input">Custom System Prompt (Per-Chat Override)</label>
           <textarea class="settings-input" id="conv-system-prompt-input" rows="4" placeholder="Leave empty to use global system prompt..."></textarea>
         </div>
 
         <div class="settings-group">
           <div style="display: flex; justify-content: space-between;">
-            <label class="settings-label">Max Context Messages Window</label>
+            <label class="settings-label" for="conv-context-slider">Max Context Messages Window</label>
             <span id="conv-context-limit-val" style="font-size: 12.5px; font-weight: 600; color: var(--accent-color);">30</span>
           </div>
-          <input type="range" id="conv-context-slider" min="2" max="100" step="2" value="30" style="width: 100%;">
+          <input type="range" id="conv-context-slider" min="1" max="500" step="1" value="30" style="width: 100%;">
           <span style="font-size: 11.5px; color: var(--text-muted);">Limits how many recent messages are sent to the model to balance context and token usage.</span>
         </div>
 
         <div class="settings-group">
-          <label class="settings-label">Workspace Folder (Per-Chat Override)</label>
+          <label class="settings-label" for="conv-workspace-input">Workspace Folder (Per-Chat Override)</label>
           <div class="ws-path-picker-row">
             <input type="text" class="settings-input" id="conv-workspace-input" placeholder="Using Global Default (Settings -> General)" readonly>
             <button type="button" class="btn-secondary" id="conv-workspace-browse-btn">Browse...</button>
@@ -166,8 +169,9 @@
         <div class="settings-group">
           <label class="settings-label" for="conv-agent-mode-select">Agent Approval Mode</label>
           <select class="settings-input" id="conv-agent-mode-select">
-            <option value="manual">Manual — ask permission before writing/editing files</option>
-            <option value="auto">Auto — allow all file reads and edits automatically</option>
+            <option value="manual">Manual — allow reads; ask before file edits/deletes and commands</option>
+            <option value="accept-edits">Accept Edits — allow reads &amp; file edits/deletes; ask before commands</option>
+            <option value="auto">Auto — allow reads, file edits/deletes, and commands automatically</option>
           </select>
         </div>
       </div>
@@ -183,7 +187,7 @@
     <div class="modal-card" style="width: 480px;">
       <div class="modal-header">
         <span class="modal-title">Export Conversation</span>
-        <button class="icon-btn close-export-modal-btn">
+        <button type="button" class="icon-btn close-export-modal-btn" aria-label="Close Export Dialog">
           <i data-lucide="x" style="width: 16px; height: 16px;"></i>
         </button>
       </div>
@@ -215,15 +219,15 @@
     <div class="modal-card single-space-dialog" style="width: 400px;">
       <div class="single-dialog-title" id="model-config-title">Model Pricing &amp; Thinking</div>
       <div class="settings-group">
-        <label class="settings-label">Input Price ($ per 1M tokens)</label>
+        <label class="settings-label" for="model-input-price">Input Price ($ per 1M tokens)</label>
         <input type="number" step="any" min="0" class="settings-input" id="model-input-price" value="0">
       </div>
       <div class="settings-group">
-        <label class="settings-label">Cached Input Price ($ per 1M tokens)</label>
+        <label class="settings-label" for="model-cached-price">Cached Input Price ($ per 1M tokens)</label>
         <input type="number" step="any" min="0" class="settings-input" id="model-cached-price" value="0">
       </div>
       <div class="settings-group">
-        <label class="settings-label">Output Price ($ per 1M tokens)</label>
+        <label class="settings-label" for="model-output-price">Output Price ($ per 1M tokens)</label>
         <input type="number" step="any" min="0" class="settings-input" id="model-output-price" value="0">
       </div>
       <label class="model-thinking-toggle-row" id="model-thinking-config-row">
@@ -241,10 +245,12 @@
   <div class="modal-overlay" id="app-dialog-modal" role="dialog" aria-modal="true" aria-labelledby="app-dialog-message" style="z-index: 250;">
     <div class="modal-card single-space-dialog" id="app-dialog-card">
       <div class="single-dialog-message" id="app-dialog-message"></div>
+      <div class="single-dialog-details" id="app-dialog-details" style="display: none;"></div>
       <input type="text" class="settings-input" id="app-dialog-input" style="display: none;">
       <div class="single-dialog-actions">
-        <button class="btn-secondary" id="app-dialog-cancel-btn" style="display: none;">Cancel</button>
-        <button class="btn-primary" id="app-dialog-ok-btn">OK</button>
+        <button type="button" class="btn-secondary" id="app-dialog-cancel-btn" style="display: none;">Cancel</button>
+        <button type="button" class="btn-secondary" id="app-dialog-alt-btn" style="display: none;">Keep Files</button>
+        <button type="button" class="btn-primary" id="app-dialog-ok-btn">OK</button>
       </div>
     </div>
   </div>

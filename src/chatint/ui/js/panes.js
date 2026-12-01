@@ -4,7 +4,7 @@
  */
 
 import { callApi, persistTabsState } from "./api.js";
-import { copyText, showConfirmDialog, showNoticeDialog } from "./dialogs.js";
+import { copyText, showConfirmDialog, showFileReversalDialog, showNoticeDialog } from "./dialogs.js";
 import { renderMarkdownWithEnhancements } from "./markdown.js";
 import {
   THINKING_LEVELS,
@@ -12,6 +12,7 @@ import {
   createTabObject,
   el,
   escapeHtml,
+  forEachOpenPane,
   formatBytesHuman,
   formatCost,
   formatTokenSpeed,
@@ -25,6 +26,7 @@ import {
   getVerifiedProviderModels,
   getWebSearchAvailability,
   getWorkspaceLabel,
+  normalizeAgentMode,
   refreshPaneHeaderLabels,
   renderIcons,
   resetTabStreamBuffers,
@@ -49,14 +51,80 @@ export function disconnectPaneResizeObservers(root = el.panesContainer) {
   });
 }
 
+function getLivePaneEls(tabId) {
+  const paneEl = el.panesContainer
+    ? el.panesContainer.querySelector(`.chat-pane[data-tab-id="${tabId}"]`)
+    : null;
+  return {
+    paneEl,
+    messagesContainer: paneEl ? paneEl.querySelector(`#messages-${tabId}`) : null,
+  };
+}
+
+function isMessagesNearBottom(messagesContainer, threshold = 120) {
+  if (!messagesContainer) return true;
+  return messagesContainer.scrollHeight - messagesContainer.scrollTop - messagesContainer.clientHeight < threshold;
+}
+
+export function updatePaneScrollBottomBtn(pane, tab) {
+  if (!pane || !tab) return;
+  const msgs = pane.querySelector(`#messages-${tab.id}`);
+  const btn = pane.querySelector(`#jump-bottom-btn-${tab.id}`);
+  if (!msgs || !btn) return;
+  const dist = msgs.scrollHeight - msgs.scrollTop - msgs.clientHeight;
+  btn.style.display = dist > 140 ? "inline-flex" : "none";
+}
+
+function _hasEarlierAssistantMessage(anchorRow) {
+  let prev = anchorRow ? anchorRow.previousElementSibling : null;
+  while (prev) {
+    if (prev.classList.contains("assistant-message-row") && prev.dataset.msgId) {
+      return true;
+    }
+    prev = prev.previousElementSibling;
+  }
+  return false;
+}
+
+function _initRestartStreamParams(pane, tab) {
+  const clientStreamId = generateClientStreamId();
+  resetTabStreamBuffers(tab);
+  tab.lastStreamError = null;
+  tab.activeStreamId = clientStreamId;
+  if (pane) setTabStreamingUI(pane, tab, true);
+  return {
+    clientStreamId,
+    useWebSearch: Boolean(tab.webSearchEnabled && getWebSearchAvailability().available),
+    useAgent: Boolean(tab.agentEnabled),
+    wsDirArg: (tab.agentEnabled || String(tab.workspaceDir || "").trim()) ? String(tab.workspaceDir || "").trim() : null,
+    modeArg: getEffectiveAgentMode(tab),
+  };
+}
+
+function _rollbackFailedRestart(tab, clientStreamId) {
+  if (tab.activeStreamId === clientStreamId) {
+    tab.activeStreamId = null;
+    const { paneEl } = getLivePaneEls(tab.id);
+    if (paneEl) setTabStreamingUI(paneEl, tab, false);
+  }
+}
+
 export function clearWelcomeAndStaleBanners(messagesContainer) {
   if (!messagesContainer) return;
   messagesContainer.querySelectorAll(".welcome-placeholder").forEach((node) => node.remove());
   messagesContainer.querySelectorAll(".stream-error-banner").forEach((banner) => {
     const parentRow = banner.parentElement;
     banner.remove();
-    if (parentRow && parentRow.classList.contains("message-row") && parentRow.children.length === 0) {
-      parentRow.remove();
+    if (parentRow && parentRow.classList.contains("message-row")) {
+      const hasBody = Boolean(
+        parentRow.dataset.msgId ||
+        parentRow.querySelector(".assistant-markdown-content")?.textContent?.trim() ||
+        parentRow.querySelector(".thinking-body")?.textContent?.trim() ||
+        parentRow.querySelector(".tool-timeline-accordion")
+      );
+      if (!hasBody || parentRow.children.length === 0) {
+        parentRow.remove();
+      }
     }
   });
 }
@@ -99,7 +167,7 @@ function reconcileRestartedStream(tab, pane, anchorRow, removeAnchor, res, clien
   }
   if (res.token_stats) {
     tab.tokenStats = res.token_stats;
-    renderTokenStats(pane, tab.id, res.token_stats);
+    if (pane && pane.isConnected) renderTokenStats(pane, tab.id, res.token_stats);
   }
   return true;
 }
@@ -154,78 +222,85 @@ export async function closeTab(tabId, { skipConfirm = false } = {}) {
   if (index === -1) return;
 
   const candidateTab = state.tabs[index];
-  const isUnlistedDraftConv = Boolean(
-    candidateTab.conversationId && !state.conversations.some((c) => c.id === candidateTab.conversationId)
-  );
-  const hasUnsentInput = Boolean((candidateTab.draftInput || "").trim());
-  let hasDraftWork =
-    hasUnsentInput ||
-    (isUnlistedDraftConv && (candidateTab.hasUnansweredPrompt || Boolean((candidateTab.systemPrompt || "").trim()))) ||
-    (!candidateTab.conversationId && Boolean(candidateTab.pendingUserDraft));
-
-  if (!skipConfirm && !hasDraftWork && isUnlistedDraftConv) {
-    try {
-      const draftConv = await callApi("get_conversation", candidateTab.conversationId);
-      const draftTitle = (draftConv && draftConv.title ? draftConv.title : "").trim();
-      const hasCustomDraftTitle = Boolean(draftTitle) && !/^New Chat(?:\s*\(\d+\))?$/i.test(draftTitle);
-      if (
-        draftConv &&
-        ((Array.isArray(draftConv.messages) && draftConv.messages.length > 0) ||
-          Boolean((draftConv.system_prompt || "").trim()) ||
-          hasCustomDraftTitle)
-      ) {
-        hasDraftWork = true;
-      }
-    } catch (_) {
-      // Ignore lookup errors when deciding confirmation
-    }
-    index = state.tabs.findIndex((t) => t.id === tabId);
-    if (index === -1) return;
-  }
-
-  if (!skipConfirm && hasDraftWork) {
-    const confirmed = await showConfirmDialog(
-      "Close this tab and discard your unsent or unanswered draft?",
-      "Discard & Close",
-      true
+  if (candidateTab._closing) return;
+  candidateTab._closing = true;
+  try {
+    const isUnlistedDraftConv = Boolean(
+      candidateTab.conversationId && !state.conversations.some((c) => c.id === candidateTab.conversationId)
     );
-    if (!confirmed) return;
-    index = state.tabs.findIndex((t) => t.id === tabId);
-    if (index === -1) return;
+    const hasUnsentInput = Boolean((candidateTab.draftInput || "").trim());
+    let hasDraftWork =
+      hasUnsentInput ||
+      (isUnlistedDraftConv && (candidateTab.hasUnansweredPrompt || Boolean((candidateTab.systemPrompt || "").trim()))) ||
+      (!candidateTab.conversationId && Boolean(candidateTab.pendingUserDraft));
+
+    if (!skipConfirm && !hasDraftWork && isUnlistedDraftConv) {
+      try {
+        const draftConv = await callApi("get_conversation", candidateTab.conversationId);
+        const draftTitle = (draftConv && draftConv.title ? draftConv.title : "").trim();
+        const hasCustomDraftTitle = Boolean(draftTitle) && !/^New Chat(?:\s*\(\d+\))?$/i.test(draftTitle);
+        if (
+          draftConv &&
+          ((Array.isArray(draftConv.messages) && draftConv.messages.length > 0) ||
+            Boolean((draftConv.system_prompt || "").trim()) ||
+            hasCustomDraftTitle)
+        ) {
+          hasDraftWork = true;
+        }
+      } catch (_) {
+        // Ignore lookup errors when deciding confirmation
+      }
+      index = state.tabs.findIndex((t) => t.id === tabId);
+      if (index === -1) return;
+    }
+
+    if (!skipConfirm && hasDraftWork) {
+      const confirmed = await showConfirmDialog(
+        "Close this tab and discard your unsent or unanswered draft?",
+        "Discard & Close",
+        true
+      );
+      if (!confirmed) return;
+      index = state.tabs.findIndex((t) => t.id === tabId);
+      if (index === -1) return;
+    }
+
+    const closedTab = state.tabs[index];
+    pendingStreamRenderTabs.delete(tabId);
+    if (closedTab.isStreaming) {
+      callApi("stop_streaming", tabId, closedTab.activeStreamId || null).catch(() => {});
+      closedTab.isStreaming = false;
+      closedTab.activeStreamId = null;
+    }
+
+    if (closedTab.conversationId && !state.conversations.some((c) => c.id === closedTab.conversationId)) {
+      state.recentlyDeletedConvIds.add(closedTab.conversationId);
+      callApi("delete_conversation", closedTab.conversationId, !hasDraftWork).catch(() => {});
+    }
+
+    state.tabs.splice(index, 1);
+    state.splitTabIds = state.splitTabIds.filter((id) => id !== tabId);
+
+    if (state.tabs.length === 0) {
+      await createNewTab();
+      return;
+    }
+
+    if (state.activeTabId === tabId) {
+      state.activeTabId = state.splitTabIds[0] || state.tabs[Math.max(0, index - 1)].id;
+    }
+
+    if (state.splitTabIds.length === 0) {
+      state.splitTabIds = [state.activeTabId];
+    }
+
+    persistTabsState();
+    renderTabs();
+    if (uiHooks.renderConversationsList) uiHooks.renderConversationsList();
+    renderActivePanes();
+  } finally {
+    candidateTab._closing = false;
   }
-
-  const closedTab = state.tabs[index];
-  if (closedTab.isStreaming) {
-    callApi("stop_streaming", tabId, closedTab.activeStreamId || null).catch(() => {});
-    closedTab.isStreaming = false;
-    closedTab.activeStreamId = null;
-  }
-
-  if (closedTab.conversationId && !state.conversations.some((c) => c.id === closedTab.conversationId)) {
-    state.recentlyDeletedConvIds.add(closedTab.conversationId);
-    callApi("delete_conversation", closedTab.conversationId, true).catch(() => {});
-  }
-
-  state.tabs.splice(index, 1);
-  state.splitTabIds = state.splitTabIds.filter((id) => id !== tabId);
-
-  if (state.tabs.length === 0) {
-    await createNewTab();
-    return;
-  }
-
-  if (state.activeTabId === tabId) {
-    state.activeTabId = state.splitTabIds[0] || state.tabs[Math.max(0, index - 1)].id;
-  }
-
-  if (state.splitTabIds.length === 0) {
-    state.splitTabIds = [state.activeTabId];
-  }
-
-  persistTabsState();
-  renderTabs();
-  if (uiHooks.renderConversationsList) uiHooks.renderConversationsList();
-  renderActivePanes();
 }
 
 export function assignTabToPaneSlot(slotIndex, targetTabId) {
@@ -318,6 +393,7 @@ export function removeSplitPane(tabId) {
   }
   persistTabsState();
   renderTabs();
+  if (uiHooks.renderConversationsList) uiHooks.renderConversationsList();
   renderActivePanes();
 }
 
@@ -333,7 +409,55 @@ export function movePane(tabId, direction) {
 
   persistTabsState();
   renderTabs();
+  if (uiHooks.renderConversationsList) uiHooks.renderConversationsList();
   renderActivePanes();
+}
+
+export function openConversationInNewTab(newConv, sourceTab = null, { inheritContext = true } = {}) {
+  if (!newConv || !newConv.id) return null;
+  state.recentlyDeletedConvIds.delete(newConv.id);
+  if (!state.conversations.some((c) => c.id === newConv.id)) {
+    state.conversations.unshift(newConv);
+  }
+  const refTab = sourceTab || state.tabs.find((t) => t.id === state.activeTabId) || null;
+  const newTab = createTabObject({
+    conversationId: newConv.id,
+    title: newConv.title,
+    systemPrompt: newConv.system_prompt || (inheritContext && refTab ? refTab.systemPrompt : ""),
+    maxContextMessages: newConv.max_context_messages || (inheritContext && refTab ? refTab.maxContextMessages : 30),
+    workspaceDir:
+      newConv.workspace_dir !== undefined
+        ? (newConv.workspace_dir || "")
+        : (inheritContext && refTab ? refTab.workspaceDir : ""),
+    agentMode: newConv.agent_mode || (inheritContext && refTab ? refTab.agentMode : undefined),
+    agentEnabled: Boolean(inheritContext && refTab && refTab.agentEnabled),
+    providerId: refTab ? (refTab._preferredProviderId || refTab.providerId) : undefined,
+    modelId: refTab ? (refTab._preferredModelId || refTab.modelId) : undefined,
+    thinkingLevel: refTab ? (refTab._preferredThinkingLevel || refTab.thinkingLevel) : undefined,
+    webSearchEnabled: Boolean(inheritContext && refTab && refTab.webSearchEnabled),
+    userSelectedModel: Boolean(refTab && refTab._userSelectedModel),
+    userSelectedThinking: Boolean(refTab && refTab._userSelectedThinking),
+  });
+  state.tabs.push(newTab);
+
+  if (!state.splitTabIds.includes(newTab.id)) {
+    if (state.splitTabIds.length < 5) {
+      state.splitTabIds.push(newTab.id);
+    } else {
+      const replaceIdx =
+        state.splitTabIds[state.splitTabIds.length - 1] === (refTab ? refTab.id : null)
+          ? 0
+          : state.splitTabIds.length - 1;
+      state.splitTabIds[replaceIdx] = newTab.id;
+    }
+  }
+
+  state.activeTabId = newTab.id;
+  persistTabsState();
+  renderTabs();
+  if (uiHooks.renderConversationsList) uiHooks.renderConversationsList();
+  renderActivePanes();
+  return newTab;
 }
 
 export async function branchActiveTabToSplitPane() {
@@ -350,42 +474,7 @@ export async function branchActiveTabToSplitPane() {
     return;
   }
 
-  const newConv = res.conversation;
-  state.recentlyDeletedConvIds.delete(newConv.id);
-  if (!state.conversations.some((c) => c.id === newConv.id)) {
-    state.conversations.unshift(newConv);
-  }
-
-  const newTab = createTabObject({
-    conversationId: newConv.id,
-    title: newConv.title,
-    systemPrompt: newConv.system_prompt || activeTab.systemPrompt || "",
-    maxContextMessages: newConv.max_context_messages || activeTab.maxContextMessages || 30,
-    workspaceDir: newConv.workspace_dir !== undefined ? (newConv.workspace_dir || "") : (activeTab.workspaceDir || ""),
-    agentMode: newConv.agent_mode || activeTab.agentMode || "manual",
-    agentEnabled: Boolean(activeTab.agentEnabled),
-    providerId: activeTab._preferredProviderId || activeTab.providerId,
-    modelId: activeTab._preferredModelId || activeTab.modelId,
-    thinkingLevel: activeTab._preferredThinkingLevel || activeTab.thinkingLevel,
-    webSearchEnabled: activeTab.webSearchEnabled,
-    userSelectedModel: activeTab._userSelectedModel,
-    userSelectedThinking: activeTab._userSelectedThinking,
-  });
-  state.tabs.push(newTab);
-
-  if (state.splitTabIds.length < 5) {
-    state.splitTabIds.push(newTab.id);
-  } else {
-    const replaceIdx =
-      state.splitTabIds[state.splitTabIds.length - 1] === activeTab.id ? 0 : state.splitTabIds.length - 1;
-    state.splitTabIds[replaceIdx] = newTab.id;
-  }
-
-  state.activeTabId = newTab.id;
-  persistTabsState();
-  renderTabs();
-  if (uiHooks.renderConversationsList) uiHooks.renderConversationsList();
-  renderActivePanes();
+  openConversationInNewTab(res.conversation, activeTab, { inheritContext: true });
 }
 
 export function renderAllTabsPopover() {
@@ -403,6 +492,8 @@ export function renderAllTabsPopover() {
       "all-tabs-popover-item" +
       (isActive ? " active" : "") +
       (isInSplit && state.splitTabIds.length > 1 ? " split-active" : "");
+    row.setAttribute("role", "button");
+    row.tabIndex = 0;
     row.innerHTML = `
       <span class="all-tabs-idx">${idx + 1}.</span>
       <span class="all-tabs-title">${escapeHtml(title)}</span>
@@ -446,6 +537,8 @@ export function renderTabs() {
       (isActive ? " active" : "") +
       (isInSplit && state.splitTabIds.length > 1 ? " split-active" : "");
     tabEl.title = title;
+    tabEl.setAttribute("role", "button");
+    tabEl.tabIndex = 0;
 
     tabEl.innerHTML = `
       <span class="tab-title">${escapeHtml(title)}</span>
@@ -492,12 +585,12 @@ export function renderTabs() {
 
 export function renderActivePanes() {
   if (!el.panesContainer) return;
-  // Snapshot any live textarea text into `tab.draftInput` before unmounting panes (`NEW-H2`)
+  // Snapshot any live textarea text into `tab.draftInput` ONLY when the pane still shows the same conversation
   el.panesContainer.querySelectorAll(".chat-pane").forEach((oldPane) => {
     const oldTabId = oldPane.dataset.tabId;
     const oldTab = state.tabs.find((t) => t.id === oldTabId);
     const oldInput = oldPane.querySelector(`#input-${oldTabId}`);
-    if (oldTab && oldInput) {
+    if (oldTab && oldInput && (oldPane.dataset.convId || "") === (oldTab.conversationId || "")) {
       oldTab.draftInput = oldInput.value;
     }
   });
@@ -505,6 +598,7 @@ export function renderActivePanes() {
   disconnectPaneResizeObservers(el.panesContainer);
   el.panesContainer.innerHTML = "";
   sanitizeSplitTabIds();
+  el.panesContainer.dataset.paneCount = String(state.splitTabIds.length);
 
   state.splitTabIds.forEach((tabId, index) => {
     const tab = state.tabs.find((t) => t.id === tabId);
@@ -522,6 +616,7 @@ export function createPaneElement(tab, index, totalPanes) {
   const pane = document.createElement("section");
   pane.className = "chat-pane" + (tab.id === state.activeTabId ? " active-pane" : "");
   pane.dataset.tabId = tab.id;
+  pane.dataset.convId = tab.conversationId || "";
 
   pane.addEventListener("mousedown", () => focusTabInUI(tab.id));
   pane.addEventListener("focusin", () => focusTabInUI(tab.id));
@@ -579,6 +674,10 @@ export function createPaneElement(tab, index, totalPanes) {
     <div class="messages-container" id="messages-${tab.id}"></div>
 
     <div class="input-section">
+      <button type="button" class="jump-to-bottom-btn" id="jump-bottom-btn-${tab.id}" title="Jump to bottom" aria-label="Jump to bottom">
+        <i data-lucide="arrow-down" style="width: 13px; height: 13px;"></i>
+        <span>Jump to bottom</span>
+      </button>
       <div class="pane-quota-banner" id="quota-banner-${tab.id}" style="display: none;"></div>
       <div class="input-box-wrapper">
         <textarea class="chat-input" id="input-${tab.id}" rows="1" placeholder="Ask anything..."></textarea>
@@ -620,7 +719,7 @@ export function createPaneElement(tab, index, totalPanes) {
     </div>
 
     <footer class="token-stats-bar" id="token-bar-${tab.id}">
-      <div class="token-stats-summary" id="token-summary-${tab.id}" title="Click to view cache breakdown">
+      <div class="token-stats-summary" id="token-summary-${tab.id}" role="button" tabindex="0" title="Click to view cache breakdown">
         <div class="token-chips-list" id="token-chips-${tab.id}">
           <span style="color: var(--text-muted);">Tokens: 0 in · 0 out</span>
         </div>
@@ -701,6 +800,10 @@ export function updatePaneModelDropdown(pane, tab) {
   const activeProviders = getDropdownProviders();
 
   if (activeProviders.length === 0) {
+    tab.providerId = "";
+    tab.modelId = "";
+    tab.thinkingLevel = "none";
+    tab._usingTempFallback = true;
     thinkingWrapper.style.display = "none";
     syncLabels();
     return;
@@ -796,7 +899,10 @@ export function updatePaneModelDropdown(pane, tab) {
   modelDropdown.onchange = () => {
     const val = modelDropdown.value;
     if (!val) return;
-    const [provId, mId] = val.split("::");
+    const sep = val.indexOf("::");
+    if (sep === -1) return;
+    const provId = val.slice(0, sep);
+    const mId = val.slice(sep + 2);
     tab.providerId = provId;
     tab.modelId = mId;
     tab._preferredProviderId = provId;
@@ -839,14 +945,7 @@ export function updatePaneWebSearchButton(pane, tab) {
 }
 
 export function syncAllPaneWebSearchButtons() {
-  if (!el.panesContainer) return;
-  el.panesContainer.querySelectorAll(".chat-pane").forEach((paneEl) => {
-    const tabId = paneEl.dataset.tabId;
-    const targetTab = state.tabs.find((t) => t.id === tabId);
-    if (targetTab) {
-      updatePaneWebSearchButton(paneEl, targetTab);
-    }
-  });
+  forEachOpenPane((paneEl, targetTab) => updatePaneWebSearchButton(paneEl, targetTab));
 }
 
 export function updatePaneAgentControls(pane, tab) {
@@ -866,17 +965,24 @@ export function updatePaneAgentControls(pane, tab) {
     agentBtn.classList.toggle("active", agentOn);
     agentBtn.setAttribute("aria-pressed", agentOn ? "true" : "false");
     agentBtn.title = agentOn
-      ? "Agent Mode ON (file read/write + URL fetch enabled)"
-      : "Agent Mode OFF (click to enable workspace tools & URL fetch)";
+      ? "Agent Mode ON (workspace file read/write/delete, commands + URL fetch)"
+      : "Agent Mode OFF (click to enable workspace tools, commands & URL fetch)";
   }
   if (policyBtn) {
     policyBtn.style.display = agentOn ? "inline-flex" : "none";
+    policyBtn.classList.toggle("is-accept-edits", mode === "accept-edits");
     policyBtn.classList.toggle("is-auto", mode === "auto");
     const txtEl = policyBtn.querySelector(".agent-policy-text");
-    if (txtEl) txtEl.textContent = mode === "auto" ? "Auto" : "Manual";
-    policyBtn.title = mode === "auto"
-      ? "Auto Mode: writes and edits execute automatically (click for Manual)"
-      : "Manual Mode: prompts before writing or editing files (click for Auto)";
+    if (txtEl) {
+      txtEl.textContent = mode === "auto" ? "Auto" : (mode === "accept-edits" ? "Accept Edits" : "Manual");
+    }
+    if (mode === "auto") {
+      policyBtn.title = "Auto Mode: reads, file edits/deletes, and commands run automatically (click for Manual)";
+    } else if (mode === "accept-edits") {
+      policyBtn.title = "Accept-Edits Mode: reads & file edits/deletes run automatically; commands ask permission (click for Auto)";
+    } else {
+      policyBtn.title = "Manual Mode: reads run automatically; file edits/deletes & commands ask permission (click for Accept Edits)";
+    }
   }
   if (wsLabelEl) {
     wsLabelEl.textContent = getWorkspaceLabel(effectiveWs);
@@ -893,14 +999,7 @@ export function updatePaneAgentControls(pane, tab) {
 }
 
 export function syncAllPaneAgentControls() {
-  if (!el.panesContainer) return;
-  el.panesContainer.querySelectorAll(".chat-pane").forEach((paneEl) => {
-    const tabId = paneEl.dataset.tabId;
-    const targetTab = state.tabs.find((t) => t.id === tabId);
-    if (targetTab) {
-      updatePaneAgentControls(paneEl, targetTab);
-    }
-  });
+  forEachOpenPane((paneEl, targetTab) => updatePaneAgentControls(paneEl, targetTab));
 }
 
 function formatDurationLabel(ms) {
@@ -963,11 +1062,17 @@ export function buildToolTimelineHtml(steps, { isStreaming = false, collapsed = 
     .map((step) => {
       const st = step.status || "done";
       const durText = formatDurationLabel(step.duration_ms);
+      const isCmdStep = step.tool === "run_command";
+      const hasExitCode = isCmdStep && step.exit_code !== undefined && step.exit_code !== null;
+      const exitBadge = hasExitCode
+        ? `<span class="tool-exit-badge ${Number(step.exit_code) === 0 ? "ok" : "err"}">exit ${escapeHtml(String(step.exit_code))}</span>`
+        : "";
       const hasDiff = Boolean(step.diff && String(step.diff).trim());
       const hasPreview = Boolean(step.result_preview && String(step.result_preview).trim());
+      const previewLabel = hasDiff ? "View diff" : (isCmdStep ? "Command output" : "Result preview");
       const detailBlock = hasDiff || hasPreview
         ? `<details class="tool-step-details">
-            <summary>${hasDiff ? "View diff" : "Result preview"}</summary>
+            <summary>${previewLabel}</summary>
             ${
               hasDiff
                 ? `<pre class="tool-diff-view">${formatUnifiedDiffHtml(step.diff)}</pre>`
@@ -981,6 +1086,7 @@ export function buildToolTimelineHtml(steps, { isStreaming = false, collapsed = 
             <span class="tool-step-status">${renderStepStatusIcon(st)}</span>
             <code class="tool-chip">${escapeHtml(step.tool || "tool")}</code>
             <span class="tool-step-summary">${escapeHtml(step.summary || step.args_preview || step.tool || "")}</span>
+            ${exitBadge}
             ${durText ? `<span class="tool-step-duration">${escapeHtml(durText)}</span>` : ""}
           </div>
           ${detailBlock}
@@ -996,7 +1102,7 @@ export function buildToolTimelineHtml(steps, { isStreaming = false, collapsed = 
 
   return `
     <div class="tool-timeline-accordion${collapsedCls}">
-      <div class="tool-timeline-header">
+      <div class="tool-timeline-header" role="button" tabindex="0">
         <div class="tool-timeline-title-left">
           ${leftIndicator}
           <span style="font-weight: 500;">${escapeHtml(headerText)}</span>
@@ -1021,6 +1127,12 @@ export function updateLiveToolTimeline(tabId) {
   const userToggled = prevAcc?.dataset?.userToggled === "1";
   const wasCollapsed = prevAcc ? prevAcc.classList.contains("collapsed") : false;
   const shouldCollapse = userToggled ? wasCollapsed : !tab.isStreaming;
+  const openStepIndices = new Set();
+  slot.querySelectorAll(".tool-timeline-step").forEach((stepEl, i) => {
+    const detailsEl = stepEl.querySelector(".tool-step-details");
+    if (detailsEl && detailsEl.open) openStepIndices.add(i);
+  });
+
   slot.style.display = "block";
   slot.innerHTML = buildToolTimelineHtml(tab.toolSteps, {
     isStreaming: Boolean(tab.isStreaming),
@@ -1029,6 +1141,14 @@ export function updateLiveToolTimeline(tabId) {
   if (userToggled) {
     const newAcc = slot.querySelector(".tool-timeline-accordion");
     if (newAcc) newAcc.dataset.userToggled = "1";
+  }
+  if (openStepIndices.size > 0) {
+    slot.querySelectorAll(".tool-timeline-step").forEach((stepEl, i) => {
+      if (openStepIndices.has(i)) {
+        const detailsEl = stepEl.querySelector(".tool-step-details");
+        if (detailsEl) detailsEl.open = true;
+      }
+    });
   }
   renderIcons(slot);
 }
@@ -1042,25 +1162,47 @@ export function renderLiveApprovalCard(slotEl, tab) {
     return;
   }
   slotEl.style.display = "block";
-  const diffSection = pa.diff && String(pa.diff).trim()
-    ? `<pre class="tool-diff-view approval-diff-preview">${formatUnifiedDiffHtml(pa.diff)}</pre>`
-    : `<div class="approval-summary-note">${escapeHtml(pa.summary || "Confirm file modification inside workspace.")}</div>`;
+  const isCommandApproval = pa.tool === "run_command" || pa.category === "workspace_command";
+  let bodySection = "";
+  if (isCommandApproval) {
+    const cmdText = String(pa.command || pa.summary || "").trim();
+    const cwdDisp = String(pa.cwd || pa.path || ".").trim() || ".";
+    const shellDisp = String(pa.shell || "powershell").trim();
+    const timeoutDisp = Number(pa.timeout_seconds || 30);
+    bodySection = `
+      <pre class="approval-cmd-preview"><code>$ ${escapeHtml(cmdText)}</code></pre>
+      <div class="approval-cmd-meta">
+        <span>cwd: <code>${escapeHtml(cwdDisp)}</code></span>
+        <span>shell: <code>${escapeHtml(shellDisp)}</code></span>
+        <span>timeout: <code>${escapeHtml(String(timeoutDisp))}s</code></span>
+      </div>
+      <div class="approval-summary-note">Runs with your user permissions inside the workspace directory. Command side effects are not auto-reverted by file undo.</div>
+    `;
+  } else if (pa.diff && String(pa.diff).trim()) {
+    bodySection = `<pre class="tool-diff-view approval-diff-preview">${formatUnifiedDiffHtml(pa.diff)}</pre>`;
+  } else {
+    bodySection = `<div class="approval-summary-note">${escapeHtml(pa.summary || "Confirm file modification inside workspace.")}</div>`;
+  }
   const disabledAttr = pa.resolving ? " disabled" : "";
+  const promoteDecision = isCommandApproval ? "allow_all_tab" : "allow_edits_tab";
+  const promoteLabel = isCommandApproval ? "Switch Tab to Auto" : "Switch Tab to Accept-Edits";
+  const headerIcon = isCommandApproval ? "terminal" : "shield-alert";
+  const headerMeta = isCommandApproval ? `cwd: ${pa.cwd || pa.path || "."}` : (pa.path || "");
 
   slotEl.innerHTML = `
-    <div class="tool-approval-card" data-approval-id="${escapeHtml(pa.approval_id)}">
+    <div class="tool-approval-card${isCommandApproval ? " is-command-approval" : ""}" data-approval-id="${escapeHtml(pa.approval_id)}">
       <div class="tool-approval-header">
         <div class="tool-approval-title">
-          <i data-lucide="shield-alert" style="width: 14px; height: 14px; color: #f59e0b;"></i>
+          <i data-lucide="${headerIcon}" style="width: 14px; height: 14px; color: #f59e0b;"></i>
           <span>Permission Required</span>
           <code class="tool-chip">${escapeHtml(pa.tool || "write_file")}</code>
         </div>
-        <span class="approval-path">${escapeHtml(pa.path || "")}</span>
+        <span class="approval-path">${escapeHtml(headerMeta)}</span>
       </div>
-      ${diffSection}
+      ${bodySection}
       <div class="tool-approval-actions">
         <button type="button" class="btn-primary approval-allow-btn" data-decision="allow_once"${disabledAttr}>Allow</button>
-        <button type="button" class="btn-secondary approval-auto-btn" data-decision="allow_all_tab"${disabledAttr}>Switch Tab to Auto</button>
+        <button type="button" class="btn-secondary approval-auto-btn" data-decision="${promoteDecision}"${disabledAttr}>${promoteLabel}</button>
         <button type="button" class="btn-danger approval-deny-btn" data-decision="deny"${disabledAttr}>Deny</button>
       </div>
     </div>
@@ -1075,22 +1217,36 @@ export function renderLiveApprovalCard(slotEl, tab) {
         b.disabled = true;
       });
       btn.textContent = "Submitting...";
-      const res = await callApi(
-        "resolve_tool_approval",
-        tab.id,
-        pa.stream_id || tab.activeStreamId || "",
-        pa.approval_id,
-        decision
-      );
+      let res = null;
+      try {
+        res = await callApi(
+          "resolve_tool_approval",
+          tab.id,
+          pa.stream_id || tab.activeStreamId || "",
+          pa.approval_id,
+          decision
+        );
+      } catch (err) {
+        const errSlot = document.getElementById(`live-approval-slot-${tab.id}`) || (slotEl.isConnected ? slotEl : null);
+        if (tab.pendingApproval && tab.pendingApproval.approval_id === pa.approval_id) {
+          tab.pendingApproval.resolving = false;
+        }
+        if (errSlot) renderLiveApprovalCard(errSlot, tab);
+        showNoticeDialog(`Failed to submit approval: ${err?.message || err}`);
+        return;
+      }
+      const liveSlot = document.getElementById(`live-approval-slot-${tab.id}`) || (slotEl.isConnected ? slotEl : null);
       if (res && res.error) {
-        if (tab.pendingApproval) tab.pendingApproval.resolving = false;
-        renderLiveApprovalCard(slotEl, tab);
+        if (tab.pendingApproval && tab.pendingApproval.approval_id === pa.approval_id) {
+          tab.pendingApproval = null;
+        }
+        if (liveSlot) renderLiveApprovalCard(liveSlot, tab);
         showNoticeDialog(res.error);
         return;
       }
       if (tab.pendingApproval && tab.pendingApproval.approval_id === pa.approval_id) {
         tab.pendingApproval = null;
-        renderLiveApprovalCard(slotEl, tab);
+        if (liveSlot) renderLiveApprovalCard(liveSlot, tab);
       }
     };
   });
@@ -1106,14 +1262,7 @@ export function updateLiveApprovalCard(tabId) {
 }
 
 export function syncAllPaneModelDropdowns() {
-  if (!el.panesContainer) return;
-  el.panesContainer.querySelectorAll(".chat-pane").forEach((paneEl) => {
-    const tabId = paneEl.dataset.tabId;
-    const targetTab = state.tabs.find((t) => t.id === tabId);
-    if (targetTab) {
-      updatePaneModelDropdown(paneEl, targetTab);
-    }
-  });
+  forEachOpenPane((paneEl, targetTab) => updatePaneModelDropdown(paneEl, targetTab));
   syncAllPaneWebSearchButtons();
 }
 
@@ -1162,7 +1311,97 @@ export function renderToolStatusBanner(toolBanner, toolState) {
       }
     }
     renderIcons(toolBanner);
+  } else {
+    toolBanner.style.display = "none";
   }
+}
+
+function findSafeMarkdownCommitOffset(text) {
+  if (!text || text.length < 2) return 0;
+  let inFenceChar = "";
+  let inFenceLen = 0;
+  let inDisplayMath = false;
+  let lastSafeOffset = 0;
+  let pos = 0;
+  const len = text.length;
+  let prevNonEmptyLine = "";
+
+  while (pos < len) {
+    const nlIdx = text.indexOf("\n", pos);
+    const lineEnd = nlIdx === -1 ? len : nlIdx;
+    const rawLine = text.slice(pos, lineEnd);
+    const trimmed = rawLine.trim();
+
+    if (!inDisplayMath) {
+      const fMatch = trimmed.match(/^(`{3,}|~{3,})/);
+      if (fMatch) {
+        const fStr = fMatch[1];
+        if (!inFenceChar) {
+          inFenceChar = fStr[0];
+          inFenceLen = fStr.length;
+        } else if (fStr[0] === inFenceChar && fStr.length >= inFenceLen && trimmed === fStr) {
+          inFenceChar = "";
+          inFenceLen = 0;
+        }
+      }
+    }
+
+    if (!inFenceChar && trimmed === "$$") {
+      inDisplayMath = !inDisplayMath;
+    }
+
+    if (!inFenceChar && !inDisplayMath && trimmed === "" && prevNonEmptyLine !== "") {
+      const nextPos = nlIdx === -1 ? len : nlIdx + 1;
+      const nextNl = text.indexOf("\n", nextPos);
+      const nextLine = nextPos < len ? text.slice(nextPos, nextNl === -1 ? len : nextNl) : "";
+      const nextTrimmed = nextLine.trim();
+      const prevWasCont = /^(?:[-*+]\s|\d+\.\s|>|\|)|^\[[^\]]+\]:/.test(prevNonEmptyLine);
+      const nextIsCont = /^(?:[-*+]\s|\d+\.\s|>|\|| {2,}|\t)|^\[[^\]]+\]:/.test(nextLine);
+      if (nextTrimmed && !prevWasCont && !nextIsCont) {
+        lastSafeOffset = nextPos;
+      }
+    }
+
+    if (trimmed !== "") {
+      prevNonEmptyLine = trimmed;
+    }
+    pos = nlIdx === -1 ? len : nlIdx + 1;
+  }
+  return lastSafeOffset;
+}
+
+function renderLiveMarkdownIncremental(contentDiv, tab) {
+  const fullText = tab.streamingContent || "";
+  let committedEl = contentDiv.querySelector(".live-md-committed");
+  let tailEl = contentDiv.querySelector(".live-md-tail");
+  if (!committedEl || !tailEl) {
+    contentDiv.innerHTML =
+      '<div class="live-md-committed" style="display: contents;"></div>' +
+      '<div class="live-md-tail" style="display: contents;"></div>';
+    committedEl = contentDiv.querySelector(".live-md-committed");
+    tailEl = contentDiv.querySelector(".live-md-tail");
+    tab._committedStreamLen = 0;
+  }
+
+  if (tab._committedStreamLen > fullText.length) {
+    committedEl.innerHTML = "";
+    tab._committedStreamLen = 0;
+  }
+
+  const safeOffset = findSafeMarkdownCommitOffset(fullText);
+  if (safeOffset > tab._committedStreamLen) {
+    const newChunk = fullText.slice(tab._committedStreamLen, safeOffset);
+    const renderedChunk = renderMarkdownWithEnhancements(newChunk, { isStreaming: true });
+    if (renderedChunk) {
+      committedEl.insertAdjacentHTML("beforeend", renderedChunk);
+      renderIcons(committedEl);
+    }
+    tab._committedStreamLen = safeOffset;
+  }
+
+  const tailText = fullText.slice(tab._committedStreamLen);
+  tailEl.innerHTML = tailText ? renderMarkdownWithEnhancements(tailText, { isStreaming: true }) : "";
+  renderIcons(tailEl);
 }
 
 export function createLiveStreamingRow(tab) {
@@ -1189,7 +1428,7 @@ export function createLiveStreamingRow(tab) {
       <span>${escapeHtml(modelTag)}${escapeHtml(thinkBadge)}</span>
     </div>
     <div class="thinking-accordion${isCollapsed ? " collapsed" : ""}" id="live-thinking-${tab.id}" style="display: ${hasThinking ? "block" : "none"};">
-      <div class="thinking-accordion-header">
+      <div class="thinking-accordion-header" role="button" tabindex="0">
         <div class="thinking-title-left">
           ${isCollapsed ? "" : '<div class="thinking-pulse"></div>'}
           <span style="font-weight: 500;">${thinkTitle}</span>
@@ -1207,6 +1446,9 @@ export function createLiveStreamingRow(tab) {
   if (hasThinking) {
     const thinkBody = liveRow.querySelector(`#live-thinking-body-${tab.id}`);
     if (thinkBody) thinkBody.textContent = tab.streamingThinking;
+    tab._lastRenderedThinkingLen = tab.streamingThinking.length;
+  } else {
+    tab._lastRenderedThinkingLen = 0;
   }
   if (tab.activeToolStatus) {
     renderToolStatusBanner(liveRow.querySelector(`#live-tool-status-${tab.id}`), tab.activeToolStatus);
@@ -1227,8 +1469,13 @@ export function createLiveStreamingRow(tab) {
   if (tab.streamingContent) {
     const contentDiv = liveRow.querySelector(`#live-content-${tab.id}`);
     if (contentDiv) {
-      contentDiv.innerHTML = renderMarkdownWithEnhancements(tab.streamingContent, { isStreaming: true });
+      tab._committedStreamLen = 0;
+      renderLiveMarkdownIncremental(contentDiv, tab);
     }
+    tab._lastRenderedContentLen = tab.streamingContent.length;
+  } else {
+    tab._lastRenderedContentLen = 0;
+    tab._committedStreamLen = 0;
   }
 
   return liveRow;
@@ -1238,18 +1485,26 @@ export function applyLiveStreamRender(tabOrId) {
   const tabId = tabOrId && typeof tabOrId === "object" ? tabOrId.id : tabOrId;
   const tab = state.tabs.find((t) => t.id === tabId);
   if (!tab) return;
-  const pane = el.panesContainer.querySelector(`.chat-pane[data-tab-id="${tab.id}"]`);
-  const messagesContainer = pane ? pane.querySelector(`#messages-${tab.id}`) : null;
+  const { paneEl: pane, messagesContainer } = getLivePaneEls(tab.id);
   if (!pane || !messagesContainer) return;
+
+  const isNearBottom = isMessagesNearBottom(messagesContainer);
 
   const thinkAcc = document.getElementById(`live-thinking-${tab.id}`);
   const thinkBody = document.getElementById(`live-thinking-body-${tab.id}`);
   if (thinkAcc && thinkBody && tab.streamingThinking) {
     thinkAcc.style.display = "block";
-    thinkBody.textContent = tab.streamingThinking;
+    if (tab.streamingThinking.length !== tab._lastRenderedThinkingLen) {
+      thinkBody.textContent = tab.streamingThinking;
+      tab._lastRenderedThinkingLen = tab.streamingThinking.length;
+      if (tab.isActivelyThinking) {
+        thinkBody.scrollTop = thinkBody.scrollHeight;
+      }
+    }
 
+    const userToggledThink = thinkAcc.dataset.userToggled === "1";
     if (tab.isActivelyThinking) {
-      thinkAcc.classList.remove("collapsed");
+      if (!userToggledThink) thinkAcc.classList.remove("collapsed");
       const leftBox = thinkAcc.querySelector(".thinking-title-left");
       const titleSpan = leftBox ? leftBox.querySelector("span") : null;
       if (titleSpan) titleSpan.textContent = "Thinking...";
@@ -1258,31 +1513,34 @@ export function applyLiveStreamRender(tabOrId) {
         pulse.className = "thinking-pulse";
         leftBox.insertBefore(pulse, leftBox.firstChild);
       }
-      thinkBody.scrollTop = thinkBody.scrollHeight;
-    }
-  }
-
-  if (tab.streamingContent) {
-    if (thinkAcc && !tab.isActivelyThinking && tab.streamingContent.trim().length > 0 && !tab.hasAutoCollapsedThinking) {
-      tab.hasAutoCollapsedThinking = true;
-      thinkAcc.classList.add("collapsed");
-      const titleSpan = thinkAcc.querySelector(".thinking-title-left span");
-      if (titleSpan) titleSpan.textContent = "Thought Process (Complete)";
+    } else if (!tab.isStreaming || (tab.streamingContent && tab.streamingContent.trim().length > 0)) {
       const pulse = thinkAcc.querySelector(".thinking-pulse");
       if (pulse) pulse.remove();
-    }
-    const contentDiv = document.getElementById(`live-content-${tab.id}`);
-    if (contentDiv) {
-      contentDiv.innerHTML = renderMarkdownWithEnhancements(tab.streamingContent, { isStreaming: true });
-      renderIcons(contentDiv);
+      const titleSpan = thinkAcc.querySelector(".thinking-title-left span");
+      if (titleSpan) {
+        titleSpan.textContent = tab.isStreaming ? "Thought Process (Complete)" : "Thought Process";
+      }
+      if (tab.streamingContent && tab.streamingContent.trim().length > 0 && !tab.hasAutoCollapsedThinking) {
+        tab.hasAutoCollapsedThinking = true;
+        if (!userToggledThink) thinkAcc.classList.add("collapsed");
+      } else if (tab.hasAutoCollapsedThinking && !userToggledThink) {
+        thinkAcc.classList.add("collapsed");
+      }
     }
   }
 
-  const isNearBottom =
-    messagesContainer.scrollHeight - messagesContainer.scrollTop - messagesContainer.clientHeight < 120;
+  if (tab.streamingContent && tab.streamingContent.length !== tab._lastRenderedContentLen) {
+    const contentDiv = document.getElementById(`live-content-${tab.id}`);
+    if (contentDiv) {
+      renderLiveMarkdownIncremental(contentDiv, tab);
+    }
+    tab._lastRenderedContentLen = tab.streamingContent.length;
+  }
+
   if (isNearBottom) {
     messagesContainer.scrollTop = messagesContainer.scrollHeight;
   }
+  updatePaneScrollBottomBtn(pane, tab);
 }
 
 function flushPendingStreamRenders() {
@@ -1331,6 +1589,23 @@ export function setTabStreamingUI(pane, tab, streaming) {
   if (stopBtn) stopBtn.style.display = streaming ? "flex" : "none";
 }
 
+async function _promptFileReversalDecision(tab, targetMsgId, includeSelf, actionLabel) {
+  if (!tab?.conversationId || !targetMsgId || String(targetMsgId).startsWith("error_")) {
+    return "keep";
+  }
+  try {
+    const preview = await callApi("preview_file_reversal", tab.conversationId, targetMsgId, Boolean(includeSelf));
+    if (preview && preview.has_changes && Array.isArray(preview.files) && preview.files.length > 0) {
+      const choice = await showFileReversalDialog(preview, actionLabel);
+      if (choice === "revert" || choice === "keep") return choice;
+      return "cancel";
+    }
+  } catch (err) {
+    console.warn("[preview_file_reversal] Failed:", err);
+  }
+  return "keep";
+}
+
 export function appendStreamErrorBanner(tab, pane, messagesContainer, errorText, existingRow = null) {
   let targetRow = existingRow;
   if (!targetRow) {
@@ -1343,7 +1618,7 @@ export function appendStreamErrorBanner(tab, pane, messagesContainer, errorText,
   errBox.className = "stream-error-banner";
   errBox.innerHTML = `
     <div><strong>Error:</strong> ${escapeHtml(errorText || "Unknown error")}</div>
-    <button class="btn-secondary stream-error-retry-btn">Retry</button>
+    <button type="button" class="btn-secondary stream-error-retry-btn">Retry</button>
   `;
   targetRow.appendChild(errBox);
 
@@ -1356,7 +1631,8 @@ export function appendStreamErrorBanner(tab, pane, messagesContainer, errorText,
         return;
       }
 
-      let prevRow = targetRow.previousElementSibling;
+      const currentRow = errBox.closest(".message-row") || targetRow;
+      let prevRow = currentRow ? currentRow.previousElementSibling : null;
       while (prevRow && !prevRow.classList.contains("user-message-row")) {
         prevRow = prevRow.previousElementSibling;
       }
@@ -1373,15 +1649,29 @@ export function appendStreamErrorBanner(tab, pane, messagesContainer, errorText,
       }
 
       retryBtn.disabled = true;
-      const clientStreamId = generateClientStreamId();
-      resetTabStreamBuffers(tab);
-      tab.lastStreamError = null;
-      tab.activeStreamId = clientStreamId;
-      setTabStreamingUI(pane, tab, true);
-        const useWebSearch = Boolean(tab.webSearchEnabled && getWebSearchAvailability().available);
-        const useAgent = Boolean(tab.agentEnabled);
-        const wsDirArg = String(tab.workspaceDir || "").trim();
-        const modeArg = getEffectiveAgentMode(tab);
+      const expectedConvId = tab.conversationId;
+      let fileReversalMode = "keep";
+      if (tab.conversationId && prevMsgId && !prevMsgId.startsWith("user_temp_")) {
+        fileReversalMode = await _promptFileReversalDecision(tab, prevMsgId, false, "Retry failed turn");
+        if (fileReversalMode === "cancel" || tab.isStreaming || !state.tabs.includes(tab) || tab.conversationId !== expectedConvId) {
+          const { paneEl: liveP, messagesContainer: liveM } = getLivePaneEls(tab.id);
+          const liveBtn = liveM?.querySelector(".stream-error-retry-btn") || (retryBtn.isConnected ? retryBtn : null);
+          if (liveBtn) liveBtn.disabled = false;
+          else if (liveP && retryBtn.isConnected) retryBtn.disabled = false;
+          return;
+        }
+      }
+
+      const { paneEl: paneBeforeRpc, messagesContainer: msgsBeforeRpc } = getLivePaneEls(tab.id);
+      const livePrevBeforeRpc =
+        (prevMsgId && msgsBeforeRpc?.querySelector(`[data-msg-id="${prevMsgId}"]`)) ||
+        (prevRow.isConnected ? prevRow : null);
+      tab._pendingZeroAssistantOnAbort = !_hasEarlierAssistantMessage(livePrevBeforeRpc);
+
+      const { clientStreamId, useWebSearch, useAgent, wsDirArg, modeArg } = _initRestartStreamParams(
+        paneBeforeRpc || pane,
+        tab
+      );
 
       try {
         let res = null;
@@ -1399,7 +1689,8 @@ export function appendStreamErrorBanner(tab, pane, messagesContainer, errorText,
             clientStreamId,
             useAgent,
             wsDirArg,
-            modeArg
+            modeArg,
+            fileReversalMode
           );
         } else {
           res = await callApi(
@@ -1420,26 +1711,31 @@ export function appendStreamErrorBanner(tab, pane, messagesContainer, errorText,
             modeArg
           );
         }
+
+        const { paneEl: livePane, messagesContainer: liveMsgs } = getLivePaneEls(tab.id);
+        const livePrevRow =
+          (prevMsgId && liveMsgs?.querySelector(`[data-msg-id="${prevMsgId}"]`)) ||
+          (prevRow.isConnected ? prevRow : null);
+
         if (!res || res.error) {
-          retryBtn.disabled = false;
-          if (tab.activeStreamId === clientStreamId) {
-            tab.activeStreamId = null;
-            setTabStreamingUI(pane, tab, false);
-          }
+          tab._pendingZeroAssistantOnAbort = false;
+          const liveRetryBtn = liveMsgs?.querySelector(".stream-error-retry-btn") || (retryBtn.isConnected ? retryBtn : null);
+          if (liveRetryBtn) liveRetryBtn.disabled = false;
+          _rollbackFailedRestart(tab, clientStreamId);
           showNoticeDialog((res && res.error) || "Failed to retry message.");
           return;
         }
 
-        if (res.user_message && res.user_message.id && prevRow) {
-          prevRow.dataset.msgId = res.user_message.id;
+        if (res.user_message && res.user_message.id && livePrevRow) {
+          livePrevRow.dataset.msgId = res.user_message.id;
         }
-        reconcileRestartedStream(tab, pane, prevRow, false, res, clientStreamId);
+        reconcileRestartedStream(tab, livePane || pane, livePrevRow, false, res, clientStreamId);
       } catch (err) {
-        retryBtn.disabled = false;
-        if (tab.activeStreamId === clientStreamId) {
-          tab.activeStreamId = null;
-          setTabStreamingUI(pane, tab, false);
-        }
+        tab._pendingZeroAssistantOnAbort = false;
+        const { messagesContainer: liveMsgs } = getLivePaneEls(tab.id);
+        const liveRetryBtn = liveMsgs?.querySelector(".stream-error-retry-btn") || (retryBtn.isConnected ? retryBtn : null);
+        if (liveRetryBtn) liveRetryBtn.disabled = false;
+        _rollbackFailedRestart(tab, clientStreamId);
         showNoticeDialog(`Failed to retry message: ${err.message || err}`);
       }
     };
@@ -1460,13 +1756,13 @@ export async function populatePaneContent(pane, tab) {
   updatePaneWebSearchButton(pane, tab);
   updatePaneAgentControls(pane, tab);
 
-  const persistConvAgentState = () => {
+  const persistConvAgentState = ({ includeWorkspace = false } = {}) => {
     const mode = getEffectiveAgentMode(tab);
     const ws = String(tab.workspaceDir || "").trim();
     if (tab.conversationId) {
       const conv = state.conversations.find((c) => c.id === tab.conversationId);
       if (conv) {
-        conv.workspace_dir = ws;
+        if (includeWorkspace) conv.workspace_dir = ws;
         conv.agent_mode = mode;
       }
       callApi(
@@ -1474,9 +1770,13 @@ export async function populatePaneContent(pane, tab) {
         tab.conversationId,
         tab.systemPrompt || "",
         tab.maxContextMessages || 30,
-        ws,
+        includeWorkspace ? ws : null,
         mode
-      ).catch(() => {});
+      )
+        .then((res) => {
+          if (res && res.error) showNoticeDialog(res.error);
+        })
+        .catch(() => {});
     }
     persistTabsState();
   };
@@ -1510,9 +1810,28 @@ export async function populatePaneContent(pane, tab) {
   const policyBtn = pane.querySelector(`#agent-policy-btn-${tab.id}`);
   if (policyBtn) {
     policyBtn.onclick = () => {
-      tab.agentMode = getEffectiveAgentMode(tab) === "auto" ? "manual" : "auto";
+      const curMode = getEffectiveAgentMode(tab);
+      tab.agentMode = curMode === "manual" ? "accept-edits" : (curMode === "accept-edits" ? "auto" : "manual");
+      tab._userSelectedAgentMode = true;
       updatePaneAgentControls(pane, tab);
       persistConvAgentState();
+    };
+  }
+
+  const jumpBottomBtn = pane.querySelector(`#jump-bottom-btn-${tab.id}`);
+  if (messagesContainer && jumpBottomBtn) {
+    messagesContainer.addEventListener(
+      "scroll",
+      () => updatePaneScrollBottomBtn(pane, tab),
+      { passive: true }
+    );
+    jumpBottomBtn.onclick = () => {
+      if (typeof messagesContainer.scrollTo === "function") {
+        messagesContainer.scrollTo({ top: messagesContainer.scrollHeight, behavior: "smooth" });
+      } else {
+        messagesContainer.scrollTop = messagesContainer.scrollHeight;
+      }
+      updatePaneScrollBottomBtn(pane, tab);
     };
   }
 
@@ -1527,7 +1846,7 @@ export async function populatePaneContent(pane, tab) {
       if (res && !res.cancelled && res.path) {
         tab.workspaceDir = res.path;
         updatePaneAgentControls(pane, tab);
-        persistConvAgentState();
+        persistConvAgentState({ includeWorkspace: true });
       }
     };
   }
@@ -1538,7 +1857,7 @@ export async function populatePaneContent(pane, tab) {
       e.stopPropagation();
       tab.workspaceDir = "";
       updatePaneAgentControls(pane, tab);
-      persistConvAgentState();
+      persistConvAgentState({ includeWorkspace: true });
     };
   }
 
@@ -1587,6 +1906,12 @@ export async function populatePaneContent(pane, tab) {
 
   chatInput.onkeydown = (e) => {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      if (
+        document.querySelector(".modal-overlay.open") ||
+        (el.allTabsPopover && el.allTabsPopover.classList.contains("open"))
+      ) {
+        return;
+      }
       e.preventDefault();
       sendMessageFromPane(pane, tab);
     }
@@ -1609,28 +1934,29 @@ export async function populatePaneContent(pane, tab) {
       messagesContainer.appendChild(createMessageElement(tab, tab.pendingUserDraft, pane));
       appendStreamErrorBanner(tab, pane, messagesContainer, tab.lastStreamError);
       renderIcons(messagesContainer);
+    } else if (tab.lastStreamError) {
+      messagesContainer.innerHTML = "";
+      appendStreamErrorBanner(tab, pane, messagesContainer, tab.lastStreamError);
+      renderTokenStats(pane, tab.id, null);
     } else {
       renderWelcomePlaceholder();
-      if (tab.lastStreamError) {
-        appendStreamErrorBanner(tab, pane, messagesContainer, tab.lastStreamError);
-      }
     }
+    updatePaneScrollBottomBtn(pane, tab);
     return;
   }
 
   messagesContainer.innerHTML =
     '<div style="color: var(--text-muted); font-size: 13px; text-align: center; margin-top: 30px;">Loading chat...</div>';
 
-  // Re-fetch once if a stream finished (`_streamGen` incremented) while `get_conversation` was in flight (`NEW-H2`)
+  // Re-fetch once if stream state transitioned (`_streamGen` incremented) while `get_conversation` was in flight (`NEW-H2`)
   for (let attempt = 0; attempt < 2; attempt++) {
     const expectedConvId = tab.conversationId;
     const genBefore = tab._streamGen || 0;
-    const wasStreamingBefore = Boolean(tab.isStreaming);
     const conv = await callApi("get_conversation", expectedConvId);
     if (!pane.isConnected || tab.conversationId !== expectedConvId) {
       return;
     }
-    if (wasStreamingBefore && (tab._streamGen || 0) !== genBefore && attempt === 0) {
+    if ((tab._streamGen || 0) !== genBefore && attempt === 0) {
       continue;
     }
     if (!conv || conv.error) {
@@ -1639,6 +1965,7 @@ export async function populatePaneContent(pane, tab) {
         persistTabsState();
       }
       renderWelcomePlaceholder();
+      updatePaneScrollBottomBtn(pane, tab);
       return;
     }
 
@@ -1646,7 +1973,13 @@ export async function populatePaneContent(pane, tab) {
     tab.systemPrompt = conv.system_prompt || tab.systemPrompt || "";
     tab.maxContextMessages = conv.max_context_messages || tab.maxContextMessages || 30;
     if (conv.workspace_dir !== undefined) tab.workspaceDir = conv.workspace_dir || "";
-    if (conv.agent_mode) tab.agentMode = conv.agent_mode === "auto" ? "auto" : "manual";
+    if (conv.agent_mode) {
+      tab.agentMode = normalizeAgentMode(
+        conv.agent_mode,
+        normalizeAgentMode(state.settings?.default_agent_mode, "manual")
+      );
+      tab._userSelectedAgentMode = true;
+    }
     tab.dbSizeBytes = Number(conv.db_size_bytes || 0);
     const storedConv = state.conversations.find((c) => c.id === conv.id);
     if (storedConv) storedConv.db_size_bytes = tab.dbSizeBytes;
@@ -1663,7 +1996,7 @@ export async function populatePaneContent(pane, tab) {
         const msgEl = createMessageElement(tab, msg, pane);
         messagesContainer.appendChild(msgEl);
       });
-    } else if (!tab.isStreaming) {
+    } else if (!tab.isStreaming && !tab.lastStreamError) {
       renderWelcomePlaceholder();
     } else {
       renderTokenStats(pane, tab.id, null);
@@ -1679,6 +2012,7 @@ export async function populatePaneContent(pane, tab) {
     }
     renderIcons(messagesContainer);
     messagesContainer.scrollTop = messagesContainer.scrollHeight;
+    updatePaneScrollBottomBtn(pane, tab);
     break;
   }
 }
@@ -1693,11 +2027,11 @@ export function createMessageElement(tab, msg, pane) {
     row.innerHTML = `
       <div class="user-bubble">${escapeHtml(msg.content)}</div>
       <div class="user-actions">
-        <button class="user-action-btn edit-msg-btn" title="Edit message">
+        <button type="button" class="user-action-btn edit-msg-btn" title="Edit message">
           <i data-lucide="pencil" style="width: 11px; height: 11px;"></i>
           <span>Edit</span>
         </button>
-        <button class="user-action-btn copy-msg-btn" title="Copy text">
+        <button type="button" class="user-action-btn copy-msg-btn" title="Copy text">
           <i data-lucide="copy" style="width: 11px; height: 11px;"></i>
           <span>Copy</span>
         </button>
@@ -1723,7 +2057,7 @@ export function createMessageElement(tab, msg, pane) {
     if (msg.thinking_content) {
       thinkingHtml = `
         <div class="thinking-accordion collapsed">
-          <div class="thinking-accordion-header">
+          <div class="thinking-accordion-header" role="button" tabindex="0">
             <div class="thinking-title-left">
               <i data-lucide="brain" style="width: 12px; height: 12px; color: var(--accent-color);"></i>
               <span style="font-weight: 500;">Thinking Process</span>
@@ -1770,13 +2104,13 @@ export function createMessageElement(tab, msg, pane) {
       ${traceHtml}
       <div class="assistant-markdown-content">${renderMarkdownWithEnhancements(msg.content)}</div>
       <div class="assistant-actions">
-        <button class="assistant-action-btn copy-msg-btn" title="Copy response">
+        <button type="button" class="assistant-action-btn copy-msg-btn" title="Copy response">
           <i data-lucide="copy" style="width: 11px; height: 11px;"></i>
           <span>Copy</span>
         </button>
         ${
           !isSystemMsg
-            ? `<button class="assistant-action-btn regen-msg-btn" title="Regenerate from here">
+            ? `<button type="button" class="assistant-action-btn regen-msg-btn" title="Regenerate from here">
                 <i data-lucide="rotate-cw" style="width: 11px; height: 11px;"></i>
                 <span>Regenerate</span>
               </button>`
@@ -1796,16 +2130,24 @@ export function createMessageElement(tab, msg, pane) {
         }
 
         regenBtn.disabled = true;
-        const clientStreamId = generateClientStreamId();
-        resetTabStreamBuffers(tab);
-        tab.lastStreamError = null;
-        tab.activeStreamId = clientStreamId;
-        setTabStreamingUI(pane, tab, true);
+        const expectedConvId = tab.conversationId;
         const realMsgId = row.dataset.msgId || msg.id;
-        const useWebSearch = Boolean(tab.webSearchEnabled && getWebSearchAvailability().available);
-        const useAgent = Boolean(tab.agentEnabled);
-        const wsDirArg = String(tab.workspaceDir || "").trim();
-        const modeArg = getEffectiveAgentMode(tab);
+        const fileReversalMode = await _promptFileReversalDecision(tab, realMsgId, true, "Regenerating this response");
+        if (fileReversalMode === "cancel" || tab.isStreaming || !state.tabs.includes(tab) || tab.conversationId !== expectedConvId) {
+          const { messagesContainer: liveM } = getLivePaneEls(tab.id);
+          const liveBtn = liveM?.querySelector(`[data-msg-id="${realMsgId}"] .regen-msg-btn`) || (regenBtn.isConnected ? regenBtn : null);
+          if (liveBtn) liveBtn.disabled = false;
+          return;
+        }
+
+        const { paneEl: paneBeforeRpc, messagesContainer: msgsBeforeRpc } = getLivePaneEls(tab.id);
+        const liveRowBeforeRpc = msgsBeforeRpc?.querySelector(`[data-msg-id="${realMsgId}"]`) || (row.isConnected ? row : null);
+        tab._pendingZeroAssistantOnAbort = !_hasEarlierAssistantMessage(liveRowBeforeRpc);
+
+        const { clientStreamId, useWebSearch, useAgent, wsDirArg, modeArg } = _initRestartStreamParams(
+          paneBeforeRpc || pane,
+          tab
+        );
         try {
           const res = await callApi(
             "regenerate_message",
@@ -1819,25 +2161,27 @@ export function createMessageElement(tab, msg, pane) {
             clientStreamId,
             useAgent,
             wsDirArg,
-            modeArg
+            modeArg,
+            fileReversalMode
           );
+          const { paneEl: livePane, messagesContainer: liveMsgs } = getLivePaneEls(tab.id);
+          const liveRow = liveMsgs?.querySelector(`[data-msg-id="${realMsgId}"]`) || (row.isConnected ? row : null);
           if (!res || res.error) {
-            regenBtn.disabled = false;
-            if (tab.activeStreamId === clientStreamId) {
-              tab.activeStreamId = null;
-              setTabStreamingUI(pane, tab, false);
-            }
+            tab._pendingZeroAssistantOnAbort = false;
+            const liveBtn = liveRow?.querySelector(".regen-msg-btn") || (regenBtn.isConnected ? regenBtn : null);
+            if (liveBtn) liveBtn.disabled = false;
+            _rollbackFailedRestart(tab, clientStreamId);
             showNoticeDialog((res && res.error) || "Failed to regenerate response.");
             return;
           }
 
-          reconcileRestartedStream(tab, pane, row, true, res, clientStreamId);
+          reconcileRestartedStream(tab, livePane || pane, liveRow, true, res, clientStreamId);
         } catch (err) {
-          regenBtn.disabled = false;
-          if (tab.activeStreamId === clientStreamId) {
-            tab.activeStreamId = null;
-            setTabStreamingUI(pane, tab, false);
-          }
+          tab._pendingZeroAssistantOnAbort = false;
+          const { messagesContainer: liveMsgs } = getLivePaneEls(tab.id);
+          const liveBtn = liveMsgs?.querySelector(`[data-msg-id="${realMsgId}"] .regen-msg-btn`) || (regenBtn.isConnected ? regenBtn : null);
+          if (liveBtn) liveBtn.disabled = false;
+          _rollbackFailedRestart(tab, clientStreamId);
           showNoticeDialog(`Failed to regenerate response: ${err.message || err}`);
         }
       };
@@ -1882,6 +2226,7 @@ export function inlineEditUserMessage(row, tab, msg, pane) {
   bubble.appendChild(actionsDiv);
 
   const cancelInlineEdit = () => {
+    if (saveBtn.disabled) return;
     bubble.classList.remove("editing");
     delete bubble._cancelInlineEdit;
     bubble.textContent = row._rawContent !== undefined ? row._rawContent : originalText;
@@ -1892,6 +2237,7 @@ export function inlineEditUserMessage(row, tab, msg, pane) {
   txt.setSelectionRange(txt.value.length, txt.value.length);
 
   txt.onkeydown = (e) => {
+    if (saveBtn.disabled) return;
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
@@ -1919,16 +2265,25 @@ export function inlineEditUserMessage(row, tab, msg, pane) {
 
     saveBtn.disabled = true;
     cancelBtn.disabled = true;
-    const clientStreamId = generateClientStreamId();
-    resetTabStreamBuffers(tab);
-    tab.lastStreamError = null;
-    tab.activeStreamId = clientStreamId;
-    setTabStreamingUI(pane, tab, true);
+    txt.disabled = true;
+    const expectedConvId = tab.conversationId;
     const realMsgId = row.dataset.msgId || msg.id;
-    const useWebSearch = Boolean(tab.webSearchEnabled && getWebSearchAvailability().available);
-    const useAgent = Boolean(tab.agentEnabled);
-    const wsDirArg = String(tab.workspaceDir || "").trim();
-    const modeArg = getEffectiveAgentMode(tab);
+    const fileReversalMode = await _promptFileReversalDecision(tab, realMsgId, false, "Editing & resending this message");
+    if (fileReversalMode === "cancel" || tab.isStreaming || !state.tabs.includes(tab) || tab.conversationId !== expectedConvId) {
+      saveBtn.disabled = false;
+      cancelBtn.disabled = false;
+      txt.disabled = false;
+      return;
+    }
+
+    const { paneEl: paneBeforeRpc, messagesContainer: msgsBeforeRpc } = getLivePaneEls(tab.id);
+    const liveRowBeforeRpc = msgsBeforeRpc?.querySelector(`[data-msg-id="${realMsgId}"]`) || (row.isConnected ? row : null);
+    tab._pendingZeroAssistantOnAbort = !_hasEarlierAssistantMessage(liveRowBeforeRpc);
+
+    const { clientStreamId, useWebSearch, useAgent, wsDirArg, modeArg } = _initRestartStreamParams(
+      paneBeforeRpc || pane,
+      tab
+    );
 
     try {
       const res = await callApi(
@@ -1944,35 +2299,42 @@ export function inlineEditUserMessage(row, tab, msg, pane) {
         clientStreamId,
         useAgent,
         wsDirArg,
-        modeArg
+        modeArg,
+        fileReversalMode
       );
+      const { paneEl: livePane, messagesContainer: liveMsgs } = getLivePaneEls(tab.id);
+      const liveRow = liveMsgs?.querySelector(`[data-msg-id="${realMsgId}"]`) || (row.isConnected ? row : null);
       if (!res || res.error) {
+        tab._pendingZeroAssistantOnAbort = false;
         saveBtn.disabled = false;
         cancelBtn.disabled = false;
-        if (tab.activeStreamId === clientStreamId) {
-          tab.activeStreamId = null;
-          setTabStreamingUI(pane, tab, false);
-        }
+        txt.disabled = false;
+        _rollbackFailedRestart(tab, clientStreamId);
         showNoticeDialog((res && res.error) || "Failed to resend edited message.");
         return;
       }
 
-      // Commit text & remove downstream DOM rows ONLY after RPC succeeds (`NEW-H3`)
-      msg.id = realMsgId;
-      row.dataset.msgId = realMsgId;
+      // Commit text & canonical message ID, and remove downstream DOM rows ONLY after RPC succeeds (`NEW-H3`)
+      const canonicalMsgId = (res && res.message_id) || realMsgId;
+      msg.id = canonicalMsgId;
       msg.content = newText;
-      row._rawContent = newText;
-      bubble.classList.remove("editing");
-      delete bubble._cancelInlineEdit;
-      bubble.textContent = newText;
-      reconcileRestartedStream(tab, pane, row, false, res, clientStreamId);
+      if (liveRow) {
+        liveRow.dataset.msgId = canonicalMsgId;
+        liveRow._rawContent = newText;
+        const liveBubble = liveRow.querySelector(".user-bubble");
+        if (liveBubble) {
+          liveBubble.classList.remove("editing");
+          delete liveBubble._cancelInlineEdit;
+          liveBubble.textContent = newText;
+        }
+      }
+      reconcileRestartedStream(tab, livePane || pane, liveRow, false, res, clientStreamId);
     } catch (err) {
+      tab._pendingZeroAssistantOnAbort = false;
       saveBtn.disabled = false;
       cancelBtn.disabled = false;
-      if (tab.activeStreamId === clientStreamId) {
-        tab.activeStreamId = null;
-        setTabStreamingUI(pane, tab, false);
-      }
+      txt.disabled = false;
+      _rollbackFailedRestart(tab, clientStreamId);
       showNoticeDialog(`Failed to resend edited message: ${err.message || err}`);
     }
   };
@@ -1999,8 +2361,9 @@ export async function sendMessageFromPane(pane, tab) {
   const messagesContainer = pane.querySelector(`#messages-${tab.id}`);
   clearWelcomeAndStaleBanners(messagesContainer);
 
+  const userMsgId = "user_temp_" + Date.now();
   const tempUserMsg = {
-    id: "user_temp_" + Date.now(),
+    id: userMsgId,
     role: "user",
     content: text,
     created_at: Date.now() / 1000,
@@ -2016,13 +2379,10 @@ export async function sendMessageFromPane(pane, tab) {
   messagesContainer.appendChild(userRow);
   renderIcons(userRow);
   messagesContainer.scrollTop = messagesContainer.scrollHeight;
+  updatePaneScrollBottomBtn(pane, tab);
 
-  const clientStreamId = generateClientStreamId();
-  resetTabStreamBuffers(tab);
-  tab.activeStreamId = clientStreamId;
-  tab.lastStreamError = null;
+  const { clientStreamId, useWebSearch, useAgent, wsDirArg, modeArg } = _initRestartStreamParams(pane, tab);
   renderTabs();
-  setTabStreamingUI(pane, tab, true);
   tab._userSelectedModel = true;
   tab._userSelectedThinking = true;
   tab._preferredProviderId = tab.providerId;
@@ -2030,22 +2390,20 @@ export async function sendMessageFromPane(pane, tab) {
   tab._preferredThinkingLevel = tab.thinkingLevel;
   tab._usingTempFallback = false;
 
-  const rollbackPendingSend = () => {
-    if (userRow && userRow.parentElement) userRow.remove();
+  const rollbackPendingSend = (livePane, liveMsgs) => {
+    const liveRow = (liveMsgs && liveMsgs.querySelector(`[data-msg-id="${userMsgId}"]`)) || (userRow.isConnected ? userRow : null);
+    if (liveRow && liveRow.parentElement) liveRow.remove();
     if (tab.pendingUserDraft === tempUserMsg) tab.pendingUserDraft = null;
     if (!tab.conversationId || !state.conversations.some((c) => c.id === tab.conversationId)) {
       tab.hasUnansweredPrompt = false;
     }
-    if (chatInput && !chatInput.value.trim()) {
-      chatInput.value = text;
-      tab.draftInput = text;
+    const liveInput = (livePane && livePane.querySelector(`#input-${tab.id}`)) || (chatInput.isConnected ? chatInput : null);
+    if (liveInput && !liveInput.value.trim()) {
+      liveInput.value = text;
     }
+    if (!tab.draftInput) tab.draftInput = text;
   };
 
-  const useWebSearch = Boolean(tab.webSearchEnabled && getWebSearchAvailability().available);
-  const useAgent = Boolean(tab.agentEnabled);
-  const wsDirArg = String(tab.workspaceDir || "").trim();
-  const modeArg = getEffectiveAgentMode(tab);
   try {
     const res = await callApi(
       "send_message",
@@ -2064,30 +2422,30 @@ export async function sendMessageFromPane(pane, tab) {
       wsDirArg,
       modeArg
     );
+    const { paneEl: livePane, messagesContainer: liveMsgs } = getLivePaneEls(tab.id);
     if (!res || res.error) {
-      rollbackPendingSend();
-      if (tab.activeStreamId === clientStreamId) {
-        tab.activeStreamId = null;
-        setTabStreamingUI(pane, tab, false);
-      }
+      rollbackPendingSend(livePane, liveMsgs);
+      _rollbackFailedRestart(tab, clientStreamId);
       renderTabs();
       if (res && res.quota_exceeded) {
         tab.quotaNotice = res.error;
         tab.quotaBannerDismissed = false;
-        updatePaneQuotaBanner(pane, tab);
+        if (livePane) updatePaneQuotaBanner(livePane, tab);
       }
       showNoticeDialog((res && res.error) || "Failed to send message.");
       return;
     }
+    const liveRow = (liveMsgs && liveMsgs.querySelector(`[data-msg-id="${userMsgId}"]`)) || (userRow.isConnected ? userRow : null);
     if (res.user_message && res.user_message.id) {
       tempUserMsg.id = res.user_message.id;
-      userRow.dataset.msgId = res.user_message.id;
+      if (liveRow) liveRow.dataset.msgId = res.user_message.id;
     }
     // Persist newly created conversationId immediately even if stream finishes/stops before `chat_named` (`H1`)
     if (res.conversation_id && (!tab.conversationId || tab.conversationId === res.conversation_id)) {
       const changed = tab.conversationId !== res.conversation_id;
       tab.conversationId = res.conversation_id;
       tab.pendingUserDraft = null;
+      if (livePane) livePane.dataset.convId = res.conversation_id;
       if (changed) persistTabsState();
     }
     if (tab.activeStreamId !== clientStreamId && tab.activeStreamId !== res.stream_id) {
@@ -2097,11 +2455,9 @@ export async function sendMessageFromPane(pane, tab) {
       tab.activeStreamId = res.stream_id;
     }
   } catch (err) {
-    rollbackPendingSend();
-    if (tab.activeStreamId === clientStreamId) {
-      tab.activeStreamId = null;
-      setTabStreamingUI(pane, tab, false);
-    }
+    const { paneEl: livePane, messagesContainer: liveMsgs } = getLivePaneEls(tab.id);
+    rollbackPendingSend(livePane, liveMsgs);
+    _rollbackFailedRestart(tab, clientStreamId);
     renderTabs();
     showNoticeDialog(`Failed to send message: ${err.message || err}`);
   }
@@ -2152,14 +2508,11 @@ export function updatePaneQuotaBanner(pane, tab) {
 }
 
 export function refreshAllPaneQuotaBanners() {
-  if (!el.panesContainer) return;
-  el.panesContainer.querySelectorAll(".chat-pane").forEach((paneEl) => {
-    const tid = paneEl.dataset.tabId;
-    const t = state.tabs.find((item) => item.id === tid);
-    if (t) {
-      t.quotaNotice = null;
-      updatePaneQuotaBanner(paneEl, t);
-    }
+  state.tabs.forEach((t) => {
+    t.quotaNotice = null;
+  });
+  forEachOpenPane((paneEl, t) => {
+    updatePaneQuotaBanner(paneEl, t);
   });
 }
 
@@ -2177,9 +2530,6 @@ export function renderTokenStats(pane, tabId, stats) {
     };
   }
 
-  if (stats && stats.google_search_totals) {
-    state.googleSearchTotals = stats.google_search_totals;
-  }
   const gt = (stats && stats.grand_total) || {};
   const actTurn = stats && stats.active_turn_tokens;
   if (summaryEl) {

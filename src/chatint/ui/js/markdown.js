@@ -20,7 +20,7 @@ export const ALLOWED_MARKDOWN_TAGS = new Set([
   // KaTeX / MathML / inline SVG fraction, cancel, & radical primitives
   "math", "semantics", "mrow", "mi", "mo", "mn", "ms", "mtext", "mspace",
   "msup", "msub", "msubsup", "mfrac", "msqrt", "mroot", "mover", "munder",
-  "munderover", "mtable", "mlabeledtr", "mtr", "mtd", "mpadded", "mphantom",
+  "munderover", "mtable", "mlabeledtr", "mtr", "mtd", "mstyle", "mpadded", "mphantom",
   "menclose", "mglyph", "annotation",
   "svg", "path", "line", "rect", "circle", "polygon", "polyline", "g",
 ]);
@@ -61,6 +61,13 @@ const FORBIDDEN_UI_CLASSES = new Set([
 const SAFE_UNTRUSTED_CLASS_RE = /^(?:hljs(?:-[a-z0-9_-]+)?|language-[a-z0-9_+-]+|task-list-item|markdown-table-scroll)$/i;
 
 const SAFE_KATEX_CLASS_RE = /^(?:katex(?:-display|-html|-mathml|-display-block)?|base|strut|mord|mbin|mrel|mopen|mclose|mpunct|minner|mop|mfrac|vlist(?:-t|-t2|-r|-s)?|pstrut|frac-line|nulldelimiter|delimsizing(?:inner)?|delimcenter|size\d+|mult|op-symbol|small-op|large-op|msupsub|reset-size\d+|sizing|mtight|textbf|textit|textrm|textsf|texttt|text|mathrm|mathbf|mathit|mathbb|mathcal|mathfrak|mathscr|mathsf|mathtt|amsrm|boldsymbol|col-align-[lcr]|arraycolsep|mtable|vertical-separator|svg-align|hide-tail|halfarrow-(?:left|right)|brace-(?:left|center|right)|overline(?:-line)?|underline(?:-line)?|stretchy|x-arrow|accent(?:-body|-full)?|rule|hline|hdashline|sqrt(?:-sign|-line)?|root|op-limits|limits|boxpad|fbox|fcolorbox|cancel-(?:lap|pad)|sout|phase-line|angl|enclosing)$/i;
+
+const SAFE_KATEX_TAGS = new Set([
+  "span", "math", "semantics", "mrow", "mi", "mo", "mn", "ms", "mtext", "mspace",
+  "msup", "msub", "msubsup", "mfrac", "msqrt", "mroot", "mover", "munder", "munderover",
+  "mtable", "mlabeledtr", "mtr", "mtd", "mstyle", "mpadded", "mphantom", "menclose", "mglyph",
+  "annotation", "svg", "path", "line", "rect", "circle", "polygon", "polyline", "g",
+]);
 
 const KATEX_POSITION_PROPS = new Set(["position", "top", "left", "right", "bottom"]);
 
@@ -213,7 +220,9 @@ export function sanitizeMarkdownDom(container, trustedKatexNodes = null) {
 
     const isTrustedKatex = Boolean(trustedKatexNodes && trustedKatexNodes.has(node));
     const isStandaloneKatexFallback =
-      trustedKatexNodes === null && Boolean(node.closest(".katex, .katex-display-block"));
+      trustedKatexNodes === null &&
+      SAFE_KATEX_TAGS.has(tag) &&
+      Boolean(node.closest("span.katex, span.katex-display-block"));
     const insideKatex = isTrustedKatex || isStandaloneKatexFallback;
 
     for (const attr of Array.from(node.attributes)) {
@@ -283,44 +292,157 @@ export function sanitizeMarkdownDom(container, trustedKatexNodes = null) {
   }
 }
 
+function _extractCodeTokens(markdownText, codeTokens, nonce) {
+  let out = "";
+  let i = 0;
+  const len = markdownText.length;
+
+  while (i < len) {
+    const atLineStart = i === 0 || markdownText[i - 1] === "\n";
+    if (atLineStart) {
+      const lineEndIdx = markdownText.indexOf("\n", i);
+      const rawOpenLine = lineEndIdx === -1 ? markdownText.slice(i) : markdownText.slice(i, lineEndIdx);
+      const openMatch = rawOpenLine.match(/^((?:[ \t]*>[ \t]?)*)[ \t]*(`{3,}|~{3,})(.*)$/);
+      if (openMatch) {
+        const bqPrefix = openMatch[1];
+        const bqLevel = (bqPrefix.match(/>/g) || []).length;
+        const fenceStr = openMatch[2];
+        const fenceChar = fenceStr[0];
+        const fenceLen = fenceStr.length;
+        const infoStr = openMatch[3];
+        if (fenceChar !== "`" || !infoStr.includes("`")) {
+          let blockEnd = len;
+          if (lineEndIdx !== -1) {
+            let searchFrom = lineEndIdx + 1;
+            while (searchFrom <= len) {
+              const nextNl = markdownText.indexOf("\n", searchFrom);
+              const rawLine = nextNl === -1 ? markdownText.slice(searchFrom) : markdownText.slice(searchFrom, nextNl);
+              let restLine = rawLine;
+              if (bqLevel > 0) {
+                const bqM = restLine.match(new RegExp(`^(?:[ \\t]*>[ \\t]?){0,${bqLevel}}`));
+                restLine = bqM ? restLine.slice(bqM[0].length) : restLine;
+              }
+              const stripped = restLine.replace(/^[ \t]+/, "").replace(/[ \t\r]+$/, "");
+              if (
+                stripped.length >= fenceLen &&
+                stripped[0] === fenceChar &&
+                stripped.split("").every((c) => c === fenceChar)
+              ) {
+                blockEnd = nextNl === -1 ? len : nextNl + 1;
+                break;
+              }
+              if (nextNl === -1) {
+                blockEnd = len;
+                break;
+              }
+              searchFrom = nextNl + 1;
+            }
+          }
+          const idx = codeTokens.length;
+          codeTokens.push(markdownText.slice(i, blockEnd));
+          out += `@@CIT_${nonce}_CODE_${idx}@@`;
+          i = blockEnd;
+          continue;
+        }
+      }
+    }
+
+    if (markdownText[i] === "`") {
+      let openEnd = i;
+      while (openEnd < len && markdownText[openEnd] === "`") openEnd++;
+      const tickLen = openEnd - i;
+      let scan = openEnd;
+      let matchedEnd = -1;
+      while (scan < len) {
+        if (markdownText[scan] === "\n") {
+          let afterNl = scan + 1;
+          while (afterNl < len && (markdownText[afterNl] === " " || markdownText[afterNl] === "\t")) afterNl++;
+          if (afterNl < len && (markdownText[afterNl] === "\n" || markdownText[afterNl] === "\r")) break;
+          scan++;
+          continue;
+        }
+        if (markdownText[scan] === "`") {
+          let closeEnd = scan;
+          while (closeEnd < len && markdownText[closeEnd] === "`") closeEnd++;
+          if (closeEnd - scan === tickLen) {
+            matchedEnd = closeEnd;
+            break;
+          }
+          scan = closeEnd;
+          continue;
+        }
+        scan++;
+      }
+      if (matchedEnd !== -1 && matchedEnd > openEnd + tickLen) {
+        const idx = codeTokens.length;
+        codeTokens.push(markdownText.slice(i, matchedEnd));
+        out += `@@CIT_${nonce}_CODE_${idx}@@`;
+        i = matchedEnd;
+        continue;
+      }
+      out += markdownText.slice(i, openEnd);
+      i = openEnd;
+      continue;
+    }
+
+    out += markdownText[i];
+    i++;
+  }
+  return out;
+}
+
 export function renderMarkdownWithEnhancements(markdownText, options = {}) {
   if (!markdownText || typeof markdownText !== "string") return "";
   const isStreaming = Boolean(options && options.isStreaming);
   const nonce = Math.random().toString(36).slice(2, 10);
 
-  // 1. Protect fenced code blocks (including unclosed trailing fences during streaming) and inline code spans
+  // 1. Protect multi-backtick/tilde fenced blocks and N-backtick inline code spans
   const codeTokens = [];
-  let protectedText = markdownText.replace(/(```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`[^`\n]+`)/g, (match) => {
-    const idx = codeTokens.length;
-    codeTokens.push(match);
-    return `@@CIT_${nonce}_CODE_${idx}@@`;
-  });
+  let protectedText = _extractCodeTokens(markdownText, codeTokens, nonce);
 
-  // 2. Protect Markdown image tags, link destinations, HTML URL/alt/title attributes, and bare URLs
-  // BEFORE KaTeX `$` extraction so `$` in query params or image alt text never leaks placeholders (`NEW-M7`).
+  // 2. Protect unambiguous URLs/attributes/images first, then block/paren math before loose link syntax,
+  // so LaTeX like `$$ f[x](y) $$` renders math cleanly while URLs/alt-texts containing `$` stay safe (`NEW-M7`).
   const linkTokens = [];
   const stashLinkPiece = (match) => {
     const idx = linkTokens.length;
     linkTokens.push(match);
     return `@@CIT_${nonce}_LINK_${idx}@@`;
   };
-  // Full Markdown image syntax `![alt](url)` (supports balanced inner parentheses in URLs)
   protectedText = protectedText.replace(/!\[(?:[^\[\]\\]|\\.)*\]\((?:\([^()\n]*\)|[^()\n]|\\\(|\\\))*\)/g, stashLinkPiece);
-  // Markdown link destination `](url)` (leaving `[label]` open so math inside link text still renders!)
-  protectedText = protectedText.replace(/\]\((?:\([^()\n]*\)|[^()\n]|\\\(|\\\))*\)/g, stashLinkPiece);
-  // Angle-bracket autolinks & HTML attributes (`href="..."`, `src="..."`, `alt="..."`, `title="..."`)
+  protectedText = protectedText.replace(/\]\((?:(?:https?:\/\/|mailto:|#)(?:[^()\n]|\([^()\n]*\))*|\([^()\n]*\))\)/gi, stashLinkPiece);
   protectedText = protectedText.replace(/<https?:\/\/[^>\s]+>/gi, stashLinkPiece);
   protectedText = protectedText.replace(/\b(?:href|src|alt|title)\s*=\s*(?:"[^"]*"|'[^']*')/gi, stashLinkPiece);
-  // Bare URLs containing `$` query parameters (`https://api.example.com/v1?$filter=a&$select=b`)
-  protectedText = protectedText.replace(/https?:\/\/[^\s<>()]+/gi, stashLinkPiece);
+  protectedText = protectedText.replace(/https?:\/\/(?:[^\s<>()]|\([^\s<>()]*\))+/gi, stashLinkPiece);
 
-  // 3. Extract and render KaTeX math into nonce-protected placeholders
+  // 3. Extract and render KaTeX block & paren math BEFORE loose `](localpath)` matching
   const mathTokens = [];
   const mathRawSources = [];
   if (typeof window !== "undefined" && window.katex) {
+    const restoreEmbeddedTokens = (text) => {
+      let res = text;
+      if (linkTokens.length > 0) {
+        const lRe = new RegExp(`@@CIT_${nonce}_LINK_(\\d+)@@`, "g");
+        for (let pass = 0; pass < 4 && lRe.test(res); pass++) {
+          lRe.lastIndex = 0;
+          res = res.replace(lRe, (_, idx) => linkTokens[Number(idx)] ?? "");
+        }
+      }
+      if (codeTokens.length > 0) {
+        const cRe = new RegExp(`@@CIT_${nonce}_CODE_(\\d+)@@`, "g");
+        res = res.replace(cRe, (_, idx) => codeTokens[Number(idx)] ?? "");
+      }
+      return res;
+    };
+    const isEscapedAt = (str, idx) => {
+      let bs = 0;
+      for (let p = idx - 1; p >= 0 && str[p] === "\\"; p--) bs++;
+      return bs % 2 === 1;
+    };
     const pushMathToken = (expr, displayMode, rawFallback) => {
+      const cleanExpr = restoreEmbeddedTokens(expr);
+      const cleanFallback = restoreEmbeddedTokens(rawFallback);
       try {
-        const rendered = window.katex.renderToString(expr.trim(), {
+        const rendered = window.katex.renderToString(cleanExpr.trim(), {
           displayMode: displayMode,
           throwOnError: false,
         });
@@ -328,19 +450,28 @@ export function renderMarkdownWithEnhancements(markdownText, options = {}) {
         const htmlOut = displayMode ? `<span class="katex-display-block">${rendered}</span>` : rendered;
         const idx = mathTokens.length;
         mathTokens.push(htmlOut);
-        mathRawSources.push(rawFallback);
+        mathRawSources.push(cleanFallback);
         return `@@CIT_${nonce}_MATH_${idx}@@`;
       } catch (e) {
-        return rawFallback;
+        return cleanFallback;
       }
     };
 
     // Block math: $$ ... $$ or \[ ... \]
-    protectedText = protectedText.replace(/\$\$([\s\S]+?)\$\$/g, (m, expr) => pushMathToken(expr, true, m));
-    protectedText = protectedText.replace(/\\\[([\s\S]+?)\\\]/g, (m, expr) => pushMathToken(expr, true, m));
+    protectedText = protectedText.replace(/\$\$([\s\S]+?)\$\$/g, (m, expr, offset, full) =>
+      isEscapedAt(full, offset) ? m : pushMathToken(expr, true, m)
+    );
+    protectedText = protectedText.replace(/\\\[([\s\S]+?)\\\]/g, (m, expr, offset, full) =>
+      isEscapedAt(full, offset) ? m : pushMathToken(expr, true, m)
+    );
+    protectedText = protectedText.replace(/\\\(([\s\S]+?)\\\)/g, (m, expr, offset, full) =>
+      isEscapedAt(full, offset) ? m : pushMathToken(expr, false, m)
+    );
 
-    // Inline math: \( ... \) or $ ... $ (closing `$` must NOT be followed by `$` or a digit so `$100–$200` & `$5/$10` stay currency!)
-    protectedText = protectedText.replace(/\\\(([\s\S]+?)\\\)/g, (m, expr) => pushMathToken(expr, false, m));
+    // Remaining Markdown link destinations (now safe from colliding with math brackets/parens)
+    protectedText = protectedText.replace(/\]\((?:\([^()\n]*\)|[^()\n]|\\\(|\\\))*\)/g, stashLinkPiece);
+
+    // Inline `$ ... $` (closing `$` must NOT be followed by `$` or a digit so `$100–$200` & `$5/$10` stay currency)
     protectedText = protectedText.replace(/(^|[^\$\\])\$([^\$\n\r]+?)\$(?![\$0-9])/g, (m, prefix, expr) => {
       if (expr.trim() !== expr || /^\d+(?:[.,]\d+)*$/.test(expr)) {
         return m;
@@ -355,7 +486,10 @@ export function renderMarkdownWithEnhancements(markdownText, options = {}) {
   // 4. Restore protected URLs/images and code blocks before running marked.parse
   if (linkTokens.length > 0) {
     const linkRestoreRe = new RegExp(`@@CIT_${nonce}_LINK_(\\d+)@@`, "g");
-    protectedText = protectedText.replace(linkRestoreRe, (_, idx) => linkTokens[Number(idx)]);
+    for (let pass = 0; pass < 6 && linkRestoreRe.test(protectedText); pass++) {
+      linkRestoreRe.lastIndex = 0;
+      protectedText = protectedText.replace(linkRestoreRe, (_, idx) => linkTokens[Number(idx)]);
+    }
   }
   if (codeTokens.length > 0) {
     const codeRestoreRe = new RegExp(`@@CIT_${nonce}_CODE_(\\d+)@@`, "g");
@@ -370,8 +504,8 @@ export function renderMarkdownWithEnhancements(markdownText, options = {}) {
   }
 
   const parser = new DOMParser();
-  const doc = parser.parseFromString(`<div>${html}</div>`, "text/html");
-  const rootContainer = doc.body.firstElementChild;
+  const doc = parser.parseFromString(html, "text/html");
+  const rootContainer = doc.body;
 
   if (rootContainer) {
     const trustedKatexNodes = new WeakSet();
@@ -404,6 +538,11 @@ export function renderMarkdownWithEnhancements(markdownText, options = {}) {
         }
         for (const textNode of textNodesToReplace) {
           const val = textNode.nodeValue;
+          if (textNode.parentElement && textNode.parentElement.closest("pre, code")) {
+            mathTokenPattern.lastIndex = 0;
+            textNode.nodeValue = val.replace(mathTokenPattern, (_, idx) => mathRawSources[Number(idx)] || "");
+            continue;
+          }
           const frag = doc.createDocumentFragment();
           let lastIdx = 0;
           mathTokenPattern.lastIndex = 0;

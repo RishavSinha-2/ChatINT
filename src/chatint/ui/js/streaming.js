@@ -19,6 +19,8 @@ import {
 import { renderConversationsList } from "./sidebar.js";
 import {
   el,
+  forEachOpenPane,
+  normalizeAgentMode,
   normalizeWebSearchModelsClient,
   refreshPaneHeaderLabels,
   renderIcons,
@@ -26,6 +28,11 @@ import {
   state,
   uiHooks,
 } from "./state.js";
+
+function isPaneNearBottom(messagesContainer, threshold = 120) {
+  if (!messagesContainer) return true;
+  return messagesContainer.scrollHeight - messagesContainer.scrollTop - messagesContainer.clientHeight < threshold;
+}
 
 export function onStreamEvent(event) {
   if (!event || !event.type) return;
@@ -135,8 +142,9 @@ export function onStreamEvent(event) {
 
   if (event.type === "token_stats_updated") {
     if (event.token_stats) {
-      if (event.token_stats.google_search_totals) {
-        state.googleSearchTotals = event.token_stats.google_search_totals;
+      if (event.conversation_id && typeof event.db_size_bytes === "number") {
+        const storedConv = state.conversations.find((c) => c.id === event.conversation_id);
+        if (storedConv) storedConv.db_size_bytes = event.db_size_bytes;
       }
       for (const matchingTab of state.tabs) {
         if (event.conversation_id && matchingTab.conversationId !== event.conversation_id) continue;
@@ -153,11 +161,54 @@ export function onStreamEvent(event) {
         }
       }
     }
+    if (event.message && event.conversation_id) {
+      const targetTab = state.tabs.find((t) => t.id === event.tab_id) ||
+        state.tabs.find((t) => t.conversationId === event.conversation_id);
+      if (targetTab) {
+        targetTab.hasUnansweredPrompt = false;
+        if (!state.recentlyDeletedConvIds.has(event.conversation_id) &&
+            !state.conversations.some((c) => c.id === event.conversation_id)) {
+          state.conversations.unshift({
+            id: event.conversation_id,
+            title: targetTab.title || "New Chat",
+            system_prompt: targetTab.systemPrompt || "",
+            max_context_messages: targetTab.maxContextMessages || 30,
+            updated_at: Date.now() / 1000,
+            db_size_bytes: Number(targetTab.dbSizeBytes || 0),
+          });
+          renderConversationsList();
+        }
+        const targetPane = el.panesContainer
+          ? el.panesContainer.querySelector(`.chat-pane[data-tab-id="${targetTab.id}"]`)
+          : null;
+        const targetMsgs = targetPane ? targetPane.querySelector(`#messages-${targetTab.id}`) : null;
+        if (targetMsgs && targetMsgs.querySelector(`#live-msg-${targetTab.id}`)) {
+          if (!event.stream_id || !targetTab.activeStreamId || event.stream_id === targetTab.activeStreamId) {
+            targetTab._pendingErrorMessage = event.message;
+          }
+        } else if (targetMsgs && event.stream_id) {
+          const partialRow = targetMsgs.querySelector(
+            `.message-row.assistant-message-row[data-stream-id="${event.stream_id}"]:not([data-msg-id])`
+          );
+          if (partialRow) {
+            const existingBanner = partialRow.querySelector(".stream-error-banner");
+            const upgradedEl = createMessageElement(targetTab, event.message, targetPane);
+            upgradedEl.dataset.streamId = event.stream_id;
+            if (existingBanner) upgradedEl.appendChild(existingBanner);
+            partialRow.replaceWith(upgradedEl);
+            renderIcons(upgradedEl);
+          }
+        }
+      }
+    }
     return;
   }
 
   const tab = state.tabs.find((t) => t.id === event.tab_id);
   if (!tab) return;
+  if (event.conversation_id && state.recentlyDeletedConvIds.has(event.conversation_id)) {
+    return;
+  }
 
   if (event.stream_id && tab.activeStreamId && event.stream_id !== tab.activeStreamId) {
     return;
@@ -233,6 +284,7 @@ export function onStreamEvent(event) {
       args_preview: event.args_preview || event.query || "",
       result_preview: event.result_preview || "",
       diff: event.diff || "",
+      exit_code: event.exit_code !== undefined ? event.exit_code : undefined,
       duration_ms: Number(event.duration_ms || 0),
     };
     if (existingIdx !== -1) {
@@ -240,13 +292,23 @@ export function onStreamEvent(event) {
     } else {
       tab.toolSteps.push(stepRecord);
     }
+    if (
+      tab.pendingApproval &&
+      (event.status === "done" || event.status === "error" || event.status === "denied") &&
+      (!tab.pendingApproval.call_id || !event.call_id || tab.pendingApproval.call_id === event.call_id)
+    ) {
+      tab.pendingApproval = null;
+      uiHooks.updateLiveApprovalCard?.(tab.id);
+    }
     if (pane && messagesContainer) {
+      const wasNearBottom = isPaneNearBottom(messagesContainer);
       const toolBanner = document.getElementById(`live-tool-status-${tab.id}`);
       if (toolBanner) {
         renderToolStatusBanner(toolBanner, tab.activeToolStatus);
       }
       uiHooks.updateLiveToolTimeline?.(tab.id);
-      messagesContainer.scrollTop = messagesContainer.scrollHeight;
+      if (wasNearBottom) messagesContainer.scrollTop = messagesContainer.scrollHeight;
+      uiHooks.updatePaneScrollBottomBtn?.(pane, tab);
     }
   } else if (event.type === "tool_approval_required") {
     tab.pendingApproval = {
@@ -254,17 +316,24 @@ export function onStreamEvent(event) {
       call_id: event.call_id || "",
       stream_id: event.stream_id || tab.activeStreamId || "",
       tool: event.tool || "write_file",
+      category: event.category || (event.tool === "run_command" ? "workspace_command" : "workspace_write"),
       path: event.path || "",
-      summary: event.summary || "Approve workspace file modification",
+      command: event.command || "",
+      cwd: event.cwd || ".",
+      shell: event.shell || "",
+      timeout_seconds: event.timeout_seconds || 30,
+      summary: event.summary || "Approve workspace action",
       diff: event.diff || "",
       resolving: false,
     };
     if (pane && messagesContainer) {
+      const wasNearBottom = isPaneNearBottom(messagesContainer);
       uiHooks.updateLiveApprovalCard?.(tab.id);
-      messagesContainer.scrollTop = messagesContainer.scrollHeight;
+      if (wasNearBottom) messagesContainer.scrollTop = messagesContainer.scrollHeight;
+      uiHooks.updatePaneScrollBottomBtn?.(pane, tab);
     }
   } else if (event.type === "agent_mode_changed") {
-    const nextMode = event.agent_mode === "auto" ? "auto" : "manual";
+    const nextMode = normalizeAgentMode(event.agent_mode, "manual");
     tab.agentMode = nextMode;
     if (tab.conversationId) {
       const conv = state.conversations.find((c) => c.id === tab.conversationId);
@@ -285,6 +354,9 @@ export function onStreamEvent(event) {
     tab.streamingContent += event.chunk || "";
     if (event.chunk && String(event.chunk).trim().length > 0) {
       tab.isActivelyThinking = false;
+      if (tab.streamingThinking && !tab.hasAutoCollapsedThinking) {
+        tab.hasAutoCollapsedThinking = true;
+      }
     }
     if (pane && messagesContainer) {
       scheduleStreamRender(tab.id);
@@ -293,9 +365,13 @@ export function onStreamEvent(event) {
     pendingStreamRenderTabs.delete(tab.id);
     tab._streamGen = (tab._streamGen || 0) + 1;
     tab.isStreaming = false;
+    tab.isActivelyThinking = false;
     tab.activeStreamId = null;
     tab.lastStreamError = null;
     tab.pendingUserDraft = null;
+    const hadZeroAssistantPending = Boolean(tab._pendingZeroAssistantOnAbort);
+    tab._pendingZeroAssistantOnAbort = false;
+
     if (event.message) {
       tab.hasUnansweredPrompt = false;
       if (tab.conversationId && !state.recentlyDeletedConvIds.has(tab.conversationId)) {
@@ -306,6 +382,7 @@ export function onStreamEvent(event) {
             system_prompt: tab.systemPrompt || "",
             max_context_messages: tab.maxContextMessages || 30,
             updated_at: Date.now() / 1000,
+            db_size_bytes: Number(event.db_size_bytes || tab.dbSizeBytes || 0),
           });
           renderConversationsList();
         }
@@ -315,9 +392,6 @@ export function onStreamEvent(event) {
 
     if (event.token_stats) {
       tab.tokenStats = event.token_stats;
-      if (event.token_stats.google_search_totals) {
-        state.googleSearchTotals = event.token_stats.google_search_totals;
-      }
     }
     if (typeof event.db_size_bytes === "number") {
       tab.dbSizeBytes = event.db_size_bytes;
@@ -326,14 +400,17 @@ export function onStreamEvent(event) {
     }
 
     if (pane && messagesContainer) {
+      const wasNearBottom = isPaneNearBottom(messagesContainer);
       const sendBtn = pane.querySelector(`#send-btn-${tab.id}`);
       const stopBtn = pane.querySelector(`#stop-btn-${tab.id}`);
       if (sendBtn) sendBtn.style.display = "flex";
       if (stopBtn) stopBtn.style.display = "none";
 
       const liveRow = document.getElementById(`live-msg-${tab.id}`);
+      let renderedFinalEl = null;
       if (event.message) {
         const finalEl = createMessageElement(tab, event.message, pane);
+        renderedFinalEl = finalEl;
         if (event.stream_id) {
           finalEl.dataset.streamId = event.stream_id;
         }
@@ -347,20 +424,49 @@ export function onStreamEvent(event) {
         liveRow.remove();
       }
 
+      if (!event.message && tab.conversationId && !messagesContainer.querySelector(".assistant-message-row[data-msg-id]")) {
+        tab.hasUnansweredPrompt = true;
+        const prevLen = state.conversations.length;
+        state.conversations = state.conversations.filter((c) => c.id !== tab.conversationId);
+        if (state.conversations.length !== prevLen) renderConversationsList();
+      }
+
       if (event.token_stats) {
         renderTokenStats(pane, tab.id, event.token_stats);
       }
       uiHooks.updatePaneQuotaBanner?.(pane, tab);
+      if (wasNearBottom) {
+        messagesContainer.scrollTop = messagesContainer.scrollHeight;
+        if (renderedFinalEl) {
+          renderedFinalEl.querySelectorAll("img").forEach((imgEl) => {
+            if (!imgEl.complete) {
+              imgEl.addEventListener(
+                "load",
+                () => {
+                  if (messagesContainer.isConnected && isPaneNearBottom(messagesContainer, 240)) {
+                    messagesContainer.scrollTop = messagesContainer.scrollHeight;
+                    uiHooks.updatePaneScrollBottomBtn?.(pane, tab);
+                  }
+                },
+                { once: true }
+              );
+            }
+          });
+        }
+      }
+      uiHooks.updatePaneScrollBottomBtn?.(pane, tab);
+    } else if (!event.message && hadZeroAssistantPending && tab.conversationId) {
+      tab.hasUnansweredPrompt = true;
+      const prevLen = state.conversations.length;
+      state.conversations = state.conversations.filter((c) => c.id !== tab.conversationId);
+      if (state.conversations.length !== prevLen) renderConversationsList();
     }
 
-    if (event.token_stats && el.panesContainer) {
-      el.panesContainer.querySelectorAll(".chat-pane").forEach((otherPane) => {
-        const otherId = otherPane.dataset.tabId;
-        if (otherId && otherId !== tab.id) {
-          const otherTab = state.tabs.find((t) => t.id === otherId);
-          if (otherTab) {
-            renderTokenStats(otherPane, otherId, otherTab.tokenStats || null);
-          }
+    if (event.token_stats && tab.conversationId) {
+      forEachOpenPane((otherPane, otherTab) => {
+        if (otherTab.id !== tab.id && otherTab.conversationId === tab.conversationId) {
+          otherTab.tokenStats = event.token_stats;
+          renderTokenStats(otherPane, otherTab.id, event.token_stats);
         }
       });
     }
@@ -369,11 +475,17 @@ export function onStreamEvent(event) {
     pendingStreamRenderTabs.delete(tab.id);
     tab._streamGen = (tab._streamGen || 0) + 1;
     tab.isStreaming = false;
+    tab.isActivelyThinking = false;
+    tab._pendingZeroAssistantOnAbort = false;
     tab.activeStreamId = null;
     tab.pendingApproval = null;
     tab.lastStreamError = event.error || "Streaming error";
+    const pendingPartialMsg = tab._pendingErrorMessage || null;
 
     if (pane && messagesContainer) {
+      const wasNearBottom = isPaneNearBottom(messagesContainer);
+      renderToolStatusBanner(document.getElementById(`live-tool-status-${tab.id}`), null);
+
       if (Array.isArray(tab.toolSteps) && tab.toolSteps.length > 0) {
         tab.toolSteps = tab.toolSteps.map((s) =>
           (s.status === "running" || s.status === "searching" || s.status === "awaiting_approval")
@@ -384,7 +496,6 @@ export function onStreamEvent(event) {
       }
       uiHooks.updateLiveApprovalCard?.(tab.id);
       if (tab.streamingThinking || tab.streamingContent) {
-        tab.isActivelyThinking = false;
         applyLiveStreamRender(tab.id);
       }
       const sendBtn = pane.querySelector(`#send-btn-${tab.id}`);
@@ -393,7 +504,22 @@ export function onStreamEvent(event) {
       if (stopBtn) stopBtn.style.display = "none";
 
       let targetRow = document.getElementById(`live-msg-${tab.id}`);
-      if (targetRow) {
+      const hasAnyOutput = Boolean(
+        tab.streamingThinking ||
+        tab.streamingContent ||
+        (Array.isArray(tab.toolSteps) && tab.toolSteps.length > 0) ||
+        pendingPartialMsg
+      );
+      if (targetRow && !hasAnyOutput) {
+        targetRow.remove();
+        targetRow = null;
+      } else if (targetRow && pendingPartialMsg) {
+        const finalPartialEl = createMessageElement(tab, pendingPartialMsg, pane);
+        targetRow.replaceWith(finalPartialEl);
+        renderIcons(finalPartialEl);
+        targetRow = finalPartialEl;
+        tab.hasUnansweredPrompt = false;
+      } else if (targetRow) {
         targetRow.removeAttribute("id");
         targetRow.classList.remove("live-streaming-row");
         targetRow.querySelectorAll("[id]").forEach((elWithId) => elWithId.removeAttribute("id"));
@@ -403,7 +529,8 @@ export function onStreamEvent(event) {
       if (event.stream_id && errorRow) {
         errorRow.dataset.streamId = event.stream_id;
       }
-      messagesContainer.scrollTop = messagesContainer.scrollHeight;
+      if (wasNearBottom) messagesContainer.scrollTop = messagesContainer.scrollHeight;
+      uiHooks.updatePaneScrollBottomBtn?.(pane, tab);
     }
     resetTabStreamBuffers(tab);
     renderTabs();

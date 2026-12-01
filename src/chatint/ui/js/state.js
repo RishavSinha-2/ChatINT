@@ -172,17 +172,16 @@ export const state = {
   activeProviderId: null,
   activeConvSettingsTabId: null,
   activeExportConvId: null,
-  googleSearchTotals: { month: "", monthly: 0, all_time: 0 },
   settingsBuffer: null,
 };
 
 export const el = {
-  appContainer: document.getElementById("app-container"),
   sidebar: document.getElementById("sidebar"),
   sidebarCollapseBtn: document.getElementById("sidebar-collapse-btn"),
   sidebarExpandBtn: document.getElementById("sidebar-expand-btn"),
   newChatBtn: document.getElementById("new-chat-btn"),
   convSearchInput: document.getElementById("conv-search-input"),
+  convSearchClearBtn: document.getElementById("conv-search-clear-btn"),
   conversationsList: document.getElementById("conversations-list"),
   uploadChatBtn: document.getElementById("upload-chat-btn"),
   uploadChatFileInput: document.getElementById("upload-chat-file-input"),
@@ -208,7 +207,6 @@ export const el = {
   exportModal: document.getElementById("export-modal"),
   exportMarkdownBtn: document.getElementById("export-markdown-btn"),
   exportJsonBtn: document.getElementById("export-json-btn"),
-  allTabsDropdownWrapper: document.getElementById("all-tabs-dropdown-wrapper"),
   allTabsMenuBtn: document.getElementById("all-tabs-menu-btn"),
   allTabsPopover: document.getElementById("all-tabs-popover"),
   modelConfigModal: document.getElementById("model-config-modal"),
@@ -222,8 +220,10 @@ export const el = {
   saveModelConfigBtn: document.getElementById("save-model-config-btn"),
   appDialogModal: document.getElementById("app-dialog-modal"),
   appDialogMessage: document.getElementById("app-dialog-message"),
+  appDialogDetails: document.getElementById("app-dialog-details"),
   appDialogInput: document.getElementById("app-dialog-input"),
   appDialogCancelBtn: document.getElementById("app-dialog-cancel-btn"),
+  appDialogAltBtn: document.getElementById("app-dialog-alt-btn"),
   appDialogOkBtn: document.getElementById("app-dialog-ok-btn"),
 };
 
@@ -233,11 +233,28 @@ export const uiHooks = {
   renderConversationsList: null,
   openConvSettingsModal: null,
   openExportModal: null,
+  openSettingsModal: null,
+  deleteConversationFromUI: null,
   saveGeneralTabInputs: null,
   saveActiveProviderInputs: null,
   renderSettingsContent: null,
   refreshProviderAccessibility: null,
+  syncAllPaneAgentControls: null,
+  updatePaneQuotaBanner: null,
+  refreshPaneQuotaBanners: null,
+  updatePaneScrollBottomBtn: null,
+  updateLiveToolTimeline: null,
+  updateLiveApprovalCard: null,
 };
+
+export function forEachOpenPane(callback) {
+  if (!el.panesContainer || typeof callback !== "function") return;
+  el.panesContainer.querySelectorAll(".chat-pane").forEach((paneEl) => {
+    const tabId = paneEl.dataset.tabId;
+    const tab = state.tabs.find((t) => t.id === tabId);
+    if (tab) callback(paneEl, tab);
+  });
+}
 
 export function getDefaultThinkingLevel() {
   const val = state.settings.default_thinking;
@@ -311,6 +328,14 @@ export function getWebSearchAvailability(geminiProvider = null, wsModelsList = n
   return { available: true, reason: "Web Search (Google Search via configured Gemini search models)" };
 }
 
+export function normalizeAgentMode(mode, fallback = "manual") {
+  const val = String(mode ?? "").trim().toLowerCase().replace(/_/g, "-");
+  if (val === "auto") return "auto";
+  if (val === "accept-edits" || val === "acceptedits") return "accept-edits";
+  if (val === "manual") return "manual";
+  return fallback;
+}
+
 export function getEffectiveWorkspaceDir(tab) {
   const tabWs = String(tab?.workspaceDir || "").trim();
   if (tabWs) return tabWs;
@@ -318,8 +343,8 @@ export function getEffectiveWorkspaceDir(tab) {
 }
 
 export function getEffectiveAgentMode(tab) {
-  const mode = tab?.agentMode || state.settings?.default_agent_mode || "manual";
-  return String(mode).toLowerCase() === "auto" ? "auto" : "manual";
+  const fallback = normalizeAgentMode(state.settings?.default_agent_mode, "manual");
+  return normalizeAgentMode(tab?.agentMode, fallback);
 }
 
 export function getWorkspaceLabel(pathStr) {
@@ -335,6 +360,14 @@ export function resetTabStreamBuffers(tab) {
   tab.streamingThinking = "";
   tab.hasAutoCollapsedThinking = false;
   tab.isActivelyThinking = false;
+  tab.streamingProviderId = null;
+  tab.streamingModelId = null;
+  tab.streamingThinkingLevel = null;
+  tab.streamingStartTime = null;
+  tab._lastRenderedThinkingLen = 0;
+  tab._lastRenderedContentLen = 0;
+  tab._committedStreamLen = 0;
+  tab._pendingErrorMessage = null;
   tab.activeToolStatus = null;
   tab.toolSteps = [];
   tab.pendingApproval = null;
@@ -379,14 +412,14 @@ export function createTabObject(overrides = {}) {
     _preferredThinkingLevel: prefThinking,
     _userSelectedModel: Boolean(overrides.userSelectedModel),
     _userSelectedThinking: Boolean(overrides.userSelectedThinking),
+    _userSelectedAgentMode: Boolean(overrides.userSelectedAgentMode || overrides.conversationId),
     _usingTempFallback: false,
     webSearchEnabled: Boolean(overrides.webSearchEnabled),
     agentEnabled: Boolean(overrides.agentEnabled),
-    agentMode: overrides.agentMode === "auto"
-      ? "auto"
-      : (overrides.agentMode === "manual"
-        ? "manual"
-        : (state.settings?.default_agent_mode === "auto" ? "auto" : "manual")),
+    agentMode: normalizeAgentMode(
+      overrides.agentMode,
+      normalizeAgentMode(state.settings?.default_agent_mode, "manual")
+    ),
     workspaceDir: String(overrides.workspaceDir || ""),
     draftInput: overrides.draftInput || "",
     hasUnansweredPrompt: Boolean(overrides.hasUnansweredPrompt),
@@ -395,8 +428,18 @@ export function createTabObject(overrides = {}) {
     toolSteps: Array.isArray(overrides.toolSteps) ? overrides.toolSteps : [],
     pendingApproval: overrides.pendingApproval || null,
     _streamGen: 0,
+    _closing: false,
+    _pendingZeroAssistantOnAbort: false,
+    _pendingErrorMessage: null,
+    _lastRenderedThinkingLen: 0,
+    _lastRenderedContentLen: 0,
+    _committedStreamLen: 0,
     isStreaming: false,
     activeStreamId: null,
+    streamingProviderId: null,
+    streamingModelId: null,
+    streamingThinkingLevel: null,
+    streamingStartTime: null,
     lastStreamError: null,
     streamingContent: "",
     streamingThinking: "",
@@ -425,6 +468,9 @@ export function sanitizeSplitTabIds() {
     clean.push(fallback);
   }
   state.splitTabIds = clean;
+  if (clean.length > 0 && !clean.includes(state.activeTabId)) {
+    state.activeTabId = clean[0];
+  }
 }
 
 export function refreshPaneHeaderLabels() {

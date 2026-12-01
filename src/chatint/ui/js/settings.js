@@ -17,11 +17,13 @@ import {
   VALID_THINKING_LEVELS,
   el,
   escapeHtml,
+  forEachOpenPane,
   formatBytesHuman,
   getDefaultThinkingLevel,
   getVerifiedProviderModels,
   getWebSearchAvailability,
   isLoopbackBaseUrl,
+  normalizeAgentMode,
   normalizeWebSearchModelsClient,
   renderIcons,
   resolveProviderDisplayName,
@@ -97,14 +99,6 @@ export function validateAllProviders(providersList = null) {
   return null;
 }
 
-export function canShowProviderModels(prov) {
-  if (!prov || prov.clear_api_key) return false;
-  const hasFetched = Array.isArray(prov.fetched_model_ids) && prov.fetched_model_ids.length > 0;
-  const loopbackOk = isLoopbackBaseUrl(prov.base_url) && (prov.sync_status === "ready" || hasFetched);
-  const hasKey = Boolean((prov.api_key && prov.api_key.trim()) || prov.has_api_key || loopbackOk);
-  return hasKey && (prov.sync_status === "ready" || hasFetched);
-}
-
 export function refreshProviderAccessibility(prov) {
   if (!prov) return;
   const typedKey = (prov.api_key || "").trim();
@@ -123,6 +117,8 @@ export function openSettingsModal() {
   const clonedProviders = JSON.parse(JSON.stringify(state.providers));
   clonedProviders.forEach((p) => {
     p._saved_has_api_key = Boolean(p.has_api_key);
+    p._clearedSavedKey = false;
+    p._isFetching = false;
     p._keyEdited = false;
     p._urlEdited = false;
   });
@@ -130,6 +126,7 @@ export function openSettingsModal() {
     providers: clonedProviders,
     settings: JSON.parse(JSON.stringify(state.settings)),
     webSearchModels: JSON.parse(JSON.stringify(state.webSearchModels)),
+    globalAgentsMd: { loaded: false, dirty: false, path: "data/AGENTS.md", content: "" },
     activeProviderId: state.activeProviderId || (state.providers[0] ? state.providers[0].id : null),
     masterSettingsTab: state.masterSettingsTab || "general",
   };
@@ -176,9 +173,9 @@ export function closeModelConfigModal(save = false) {
     const inVal = parseFloat(el.modelInputPrice.value);
     const cacheVal = parseFloat(el.modelCachedPrice.value);
     const outVal = parseFloat(el.modelOutputPrice.value);
-    modelObj.input_price = !isNaN(inVal) && inVal >= 0 ? inVal : 0.0;
-    modelObj.cached_input_price = !isNaN(cacheVal) && cacheVal >= 0 ? cacheVal : 0.0;
-    modelObj.output_price = !isNaN(outVal) && outVal >= 0 ? outVal : 0.0;
+    modelObj.input_price = Number.isFinite(inVal) && inVal >= 0 ? inVal : 0.0;
+    modelObj.cached_input_price = Number.isFinite(cacheVal) && cacheVal >= 0 ? cacheVal : 0.0;
+    modelObj.output_price = Number.isFinite(outVal) && outVal >= 0 ? outVal : 0.0;
     if (!isWebSearch) {
       modelObj.supports_thinking = el.modelSupportsThinkingCheck.checked ? 1 : 0;
     }
@@ -260,13 +257,23 @@ async function runProviderFetchAction({
   onSuccess,
   failPrefix = "Could not fetch models",
 }) {
-  const typedKey = prov ? ((prov.api_key || "").trim() || null) : null;
+  if (prov && prov._isFetching) return;
+  const sessionBuf = state.settingsBuffer;
+  const rawKey = prov ? String(prov.api_key || "") : "";
+  const typedKey = rawKey.trim().length > 0 ? rawKey : null;
   // Pass `""` (not `null`) when `useTypedBaseUrl` is true and user cleared `#prov-base-url-input` (`NEW-M5`)
   const typedBaseUrl = useTypedBaseUrl && prov ? String(prov.base_url ?? "").trim() : null;
   const isEnabled = prov ? Boolean(prov.is_enabled) : true;
   const clearApiKey = Boolean(prov && prov.clear_api_key && !typedKey);
   const provName = prov ? (prov.name || null) : null;
 
+  if (prov) prov._isFetching = true;
+  const siblingBtns = Array.from(
+    el.settingsTabContent?.querySelectorAll(".auto-add-models-btn, .fetch-models-btn, .ws-auto-add-models-btn, .ws-fetch-models-btn") || []
+  );
+  siblingBtns.forEach((b) => {
+    b.disabled = true;
+  });
   btn.disabled = true;
   btn.innerHTML = '<i data-lucide="loader" style="width: 11px; height: 11px;"></i> Fetching...';
   renderIcons(btn);
@@ -286,10 +293,24 @@ async function runProviderFetchAction({
   } catch (err) {
     callErr = err;
   } finally {
-    btn.disabled = false;
-    btn.innerHTML = idleHtml;
-    renderIcons(btn);
+    if (prov) prov._isFetching = false;
+    siblingBtns.forEach((b) => {
+      if (b.isConnected) b.disabled = false;
+    });
+    if (btn.isConnected) {
+      btn.disabled = false;
+      btn.innerHTML = idleHtml;
+      renderIcons(btn);
+    }
   }
+
+  if (!state.settingsBuffer || state.settingsBuffer !== sessionBuf) {
+    return;
+  }
+
+  saveGeneralTabInputs();
+  saveWebSearchTabInputs();
+  saveActiveProviderInputs();
 
   if (res && !res.error && res.models && res.models.length > 0 && prov) {
     onSuccess(res);
@@ -419,6 +440,7 @@ export function renderSettingsContent(options = {}) {
   const sameWebSearchView = !resetScroll && prevTab === "websearch" && buf.masterSettingsTab === "websearch";
   const prevModelsScroll = (sameProviderView || sameWebSearchView) && prevModelsList ? prevModelsList.scrollTop : 0;
   const sameGeneralView = !resetScroll && prevTab === "general" && buf.masterSettingsTab === "general";
+  const prevStorageDetailsOpen = sameGeneralView && Boolean(document.getElementById("storage-large-chats-details")?.open);
 
   el.settingsTabContent.innerHTML = "";
 
@@ -428,26 +450,26 @@ export function renderSettingsContent(options = {}) {
 
     el.settingsTabContent.innerHTML = `
       <div class="settings-group">
-        <label class="settings-label">Global Default System Prompt</label>
+        <label class="settings-label" for="setting-global-system-prompt">Global Default System Prompt</label>
         <textarea class="settings-input" id="setting-global-system-prompt" rows="3">${escapeHtml(buf.settings.global_system_prompt || "")}</textarea>
       </div>
 
       <div class="settings-group">
-        <label class="settings-label">Default Provider</label>
+        <label class="settings-label" for="setting-default-provider">Default Provider</label>
         <select class="settings-input" id="setting-default-provider">
           ${buf.providers.map((p) => `<option value="${escapeHtml(p.id)}" ${p.id === defProvId ? "selected" : ""}>${escapeHtml(p.name)}</option>`).join("")}
         </select>
       </div>
 
       <div class="settings-group">
-        <label class="settings-label">Default Model</label>
+        <label class="settings-label" for="setting-default-model">Default Model</label>
         <select class="settings-input" id="setting-default-model">
           ${defModelOptions}
         </select>
       </div>
 
       <div class="settings-group">
-        <label class="settings-label">Default Thinking</label>
+        <label class="settings-label" for="setting-default-thinking">Default Thinking</label>
         <select class="settings-input" id="setting-default-thinking">
           ${THINKING_LEVELS.map(
             (lvl) => `<option value="${lvl.value}" ${lvl.value === (buf.settings.default_thinking || "medium") ? "selected" : ""}>${lvl.label}</option>`
@@ -456,7 +478,7 @@ export function renderSettingsContent(options = {}) {
       </div>
 
       <div class="settings-group">
-        <label class="settings-label">Appearance Theme</label>
+        <label class="settings-label" for="setting-theme">Appearance Theme</label>
         <select class="settings-input" id="setting-theme">
           <option value="dark" ${buf.settings.theme === "dark" ? "selected" : ""}>Dark Theme</option>
           <option value="light" ${buf.settings.theme === "light" ? "selected" : ""}>Light Theme</option>
@@ -476,9 +498,19 @@ export function renderSettingsContent(options = {}) {
       <div class="settings-group">
         <label class="settings-label" for="setting-default-agent-mode">Default Agent Approval Mode</label>
         <select class="settings-input" id="setting-default-agent-mode">
-          <option value="manual" ${buf.settings.default_agent_mode !== "auto" ? "selected" : ""}>Manual — ask permission before writing or editing files</option>
-          <option value="auto" ${buf.settings.default_agent_mode === "auto" ? "selected" : ""}>Auto — allow all file reads and edits automatically</option>
+          <option value="manual" ${normalizeAgentMode(buf.settings.default_agent_mode, "manual") === "manual" ? "selected" : ""}>Manual — allow reads; ask permission before file edits/deletes and commands</option>
+          <option value="accept-edits" ${normalizeAgentMode(buf.settings.default_agent_mode, "manual") === "accept-edits" ? "selected" : ""}>Accept Edits — allow reads &amp; file edits/deletes; ask permission before commands</option>
+          <option value="auto" ${normalizeAgentMode(buf.settings.default_agent_mode, "manual") === "auto" ? "selected" : ""}>Auto — allow reads, file edits/deletes, and commands automatically</option>
         </select>
+      </div>
+
+      <div class="settings-group">
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px;">
+          <label class="settings-label" for="setting-global-agents-md" style="margin: 0;">Global Agent Instructions (AGENTS.md)</label>
+          <span id="setting-global-agents-md-path" style="font-size: 11px; color: var(--text-muted); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;">${escapeHtml(buf.globalAgentsMd?.path || "data/AGENTS.md")}</span>
+        </div>
+        <textarea class="settings-input" id="setting-global-agents-md" rows="4" placeholder="Global AGENTS.md rules applied across all Agent Mode workspaces (overridden by workspace/subdirectory AGENTS.md)...">${escapeHtml(buf.globalAgentsMd?.content || "")}</textarea>
+        <span style="font-size: 11.5px; color: var(--text-muted);">Stored in <code>data/AGENTS.md</code>. Precedence: current subdirectory &gt; workspace root &gt; parent repo dir &gt; global.</span>
       </div>
 
       <div class="settings-group" style="padding-top: 8px; border-top: 1px solid var(--border-subtle);">
@@ -500,7 +532,7 @@ export function renderSettingsContent(options = {}) {
             </select>
           </div>
         </div>
-        <details class="storage-large-chats-details" id="storage-large-chats-details">
+        <details class="storage-large-chats-details" id="storage-large-chats-details"${prevStorageDetailsOpen ? " open" : ""}>
           <summary class="storage-large-chats-summary">Manage Large Chats</summary>
           <div class="storage-large-chats-list" id="storage-large-chats-list">
             <div style="font-size: 11.5px; color: var(--text-muted); padding: 6px 0;">Loading conversation sizes...</div>
@@ -563,13 +595,15 @@ export function renderSettingsContent(options = {}) {
     if (wsBrowseBtn) {
       wsBrowseBtn.onclick = async () => {
         const res = await callApi("select_workspace_folder");
+        if (state.settingsBuffer !== buf) return;
         if (res && res.error) {
           showNoticeDialog(res.error);
           return;
         }
         if (res && !res.cancelled && res.path) {
           buf.settings.default_workspace_dir = res.path;
-          if (wsInput) wsInput.value = res.path;
+          const liveWsInput = document.getElementById("setting-default-workspace-dir");
+          if (liveWsInput) liveWsInput.value = res.path;
         }
       };
     }
@@ -581,8 +615,36 @@ export function renderSettingsContent(options = {}) {
     }
     if (agentModeSel) {
       agentModeSel.onchange = () => {
-        buf.settings.default_agent_mode = agentModeSel.value === "auto" ? "auto" : "manual";
+        buf.settings.default_agent_mode = normalizeAgentMode(agentModeSel.value, "manual");
       };
+    }
+
+    const agentsMdInput = document.getElementById("setting-global-agents-md");
+    const agentsMdPathEl = document.getElementById("setting-global-agents-md-path");
+    if (agentsMdInput && buf.globalAgentsMd) {
+      agentsMdInput.oninput = () => {
+        buf.globalAgentsMd.content = agentsMdInput.value;
+        buf.globalAgentsMd.dirty = true;
+      };
+      if (!buf.globalAgentsMd.loaded && window.pywebview?.api?.get_global_agents_md) {
+        buf.globalAgentsMd.loaded = true;
+        callApi("get_global_agents_md")
+          .then((res) => {
+            if (!res || res.error || !state.settingsBuffer || state.settingsBuffer !== buf) return;
+            if (res.path) {
+              buf.globalAgentsMd.path = res.path;
+              const livePath = document.getElementById("setting-global-agents-md-path");
+              if (livePath) livePath.textContent = res.path;
+              else if (agentsMdPathEl) agentsMdPathEl.textContent = res.path;
+            }
+            if (!buf.globalAgentsMd.dirty && typeof res.content === "string") {
+              buf.globalAgentsMd.content = res.content;
+              const liveInput = document.getElementById("setting-global-agents-md");
+              if (liveInput) liveInput.value = res.content;
+            }
+          })
+          .catch(() => {});
+      }
     }
 
     const maxChatSel = document.getElementById("setting-max-chat-size-mb");
@@ -1060,6 +1122,9 @@ export function renderSettingsContent(options = {}) {
     const clearKeyBtn = document.getElementById("clear-api-key-btn");
     if (clearKeyBtn && activeProv) {
       clearKeyBtn.onclick = () => {
+        saveActiveProviderInputs();
+        activeProv._saved_has_api_key = false;
+        activeProv._clearedSavedKey = true;
         activeProv._keyEdited = true;
         activeProv.api_key = "";
         activeProv.api_key_mask = "";
@@ -1265,6 +1330,8 @@ export function renderSettingsContent(options = {}) {
         (prevTab === "providers" && buf.masterSettingsTab === "providers"))
     ) {
       modalBody.scrollTop = prevModalScroll;
+    } else if (modalBody) {
+      modalBody.scrollTop = 0;
     }
     const newSubNav = el.settingsTabContent.querySelector(".providers-sub-nav");
     if (newSubNav && prevSubNavScroll > 0 && buf.masterSettingsTab === "providers") {
@@ -1313,7 +1380,15 @@ export function saveGeneralTabInputs() {
 
     const modeSelect = document.getElementById("setting-default-agent-mode");
     if (modeSelect) {
-      buf.settings.default_agent_mode = modeSelect.value === "auto" ? "auto" : "manual";
+      buf.settings.default_agent_mode = normalizeAgentMode(modeSelect.value, "manual");
+    }
+
+    const agentsMdInput = document.getElementById("setting-global-agents-md");
+    if (agentsMdInput && buf.globalAgentsMd) {
+      if (agentsMdInput.value !== buf.globalAgentsMd.content) {
+        buf.globalAgentsMd.dirty = true;
+      }
+      buf.globalAgentsMd.content = agentsMdInput.value;
     }
 
     const maxChatSel = document.getElementById("setting-max-chat-size-mb");
@@ -1372,6 +1447,9 @@ export function saveActiveProviderInputs() {
           prov.clear_api_key = false;
         } else {
           delete prov.api_key;
+          if (prov._clearedSavedKey) {
+            prov.clear_api_key = true;
+          }
           const hasFetched = Array.isArray(prov.fetched_model_ids) && prov.fetched_model_ids.length > 0;
           const loopbackReady = !prov.clear_api_key && isLoopbackBaseUrl(prov.base_url) && hasFetched;
           prov.has_api_key = Boolean((prov._saved_has_api_key && !prov.clear_api_key) || loopbackReady);
@@ -1383,8 +1461,10 @@ export function saveActiveProviderInputs() {
   }
 }
 
+let isSavingSettings = false;
+
 export async function saveSettingsFromModal() {
-  if (!state.settingsBuffer) return;
+  if (isSavingSettings || !state.settingsBuffer) return;
   saveGeneralTabInputs();
   saveWebSearchTabInputs();
   saveActiveProviderInputs();
@@ -1396,80 +1476,114 @@ export async function saveSettingsFromModal() {
     return;
   }
 
+  if (buf.globalAgentsMd && buf.globalAgentsMd.dirty) {
+    const agText = String(buf.globalAgentsMd.content || "");
+    if (agText.includes("\0")) {
+      showNoticeDialog("Global AGENTS.md cannot contain NUL bytes.");
+      return;
+    }
+    const maxBytes = buf.globalAgentsMd.max_bytes || 32 * 1024;
+    const byteLen = typeof TextEncoder !== "undefined" ? new TextEncoder().encode(agText).length : agText.length;
+    if (byteLen > maxBytes) {
+      showNoticeDialog(`Global AGENTS.md exceeds maximum allowed size (${Math.round(maxBytes / 1024)} KiB).`);
+      return;
+    }
+  }
+
   const cleanProvidersPayload = buf.providers.map((p) => {
     const copy = { ...p };
     delete copy._saved_has_api_key;
+    delete copy._clearedSavedKey;
+    delete copy._isFetching;
     delete copy._keyEdited;
     delete copy._urlEdited;
     return copy;
   });
 
-  const res = await callApi("save_settings", cleanProvidersPayload, buf.settings, buf.webSearchModels);
-  if (res && res.error) {
-    showNoticeDialog(res.error);
-    return;
-  }
+  isSavingSettings = true;
+  if (el.saveSettingsBtn) el.saveSettingsBtn.disabled = true;
+  try {
+    const res = await callApi("save_settings", cleanProvidersPayload, buf.settings, buf.webSearchModels);
+    if (res && res.error) {
+      showNoticeDialog(res.error);
+      return;
+    }
 
-  if (res && Array.isArray(res.providers)) {
-    state.providers = res.providers;
-  } else {
-    state.providers = cleanProvidersPayload;
-    state.providers.forEach((p) => {
-      delete p.api_key;
-      delete p.clear_api_key;
-    });
-  }
+    // Commit saved DB/.env state immediately before secondary global AGENTS.md write
+    if (res && Array.isArray(res.providers)) {
+      state.providers = res.providers;
+    } else {
+      state.providers = cleanProvidersPayload;
+      state.providers.forEach((p) => {
+        delete p.api_key;
+        delete p.clear_api_key;
+      });
+    }
+    state.settings = buf.settings;
+    if (res && Array.isArray(res.web_search_models)) {
+      state.webSearchModels = normalizeWebSearchModelsClient(res.web_search_models);
+    } else {
+      state.webSearchModels = normalizeWebSearchModelsClient(buf.webSearchModels);
+    }
+    state.activeProviderId = buf.activeProviderId;
+    state.masterSettingsTab = buf.masterSettingsTab;
 
-  state.settings = buf.settings;
-
-  if (res && Array.isArray(res.web_search_models)) {
-    state.webSearchModels = normalizeWebSearchModelsClient(res.web_search_models);
-  } else {
-    state.webSearchModels = normalizeWebSearchModelsClient(buf.webSearchModels);
-  }
-
-  state.activeProviderId = buf.activeProviderId;
-  state.masterSettingsTab = buf.masterSettingsTab;
-
-  closeSettingsModal(true);
-
-  for (const tab of state.tabs) {
-    if (!tab.conversationId) {
-      if (!tab._userSelectedModel) {
-        tab._preferredProviderId = state.settings.default_provider || "";
-        tab._preferredModelId = state.settings.default_model || "";
+    if (buf.globalAgentsMd && buf.globalAgentsMd.dirty && window.pywebview?.api?.save_global_agents_md) {
+      const agRes = await callApi("save_global_agents_md", buf.globalAgentsMd.content);
+      if (agRes && agRes.error) {
+        showNoticeDialog(agRes.error);
+        return;
       }
-      if (!tab._userSelectedThinking) {
-        tab._preferredThinkingLevel = getDefaultThinkingLevel();
+      buf.globalAgentsMd.dirty = false;
+    }
+
+    closeSettingsModal(true);
+
+    const statsPromises = [];
+    for (const tab of state.tabs) {
+      if (!tab.conversationId) {
+        if (!tab._userSelectedModel) {
+          tab._preferredProviderId = state.settings.default_provider || "";
+          tab._preferredModelId = state.settings.default_model || "";
+        }
+        if (!tab._userSelectedThinking) {
+          tab._preferredThinkingLevel = getDefaultThinkingLevel();
+        }
+        if (!tab._userSelectedAgentMode) {
+          tab.agentMode = normalizeAgentMode(state.settings.default_agent_mode, "manual");
+        }
+      } else {
+        statsPromises.push(
+          callApi("get_conversation_token_stats", tab.conversationId)
+            .then((stats) => {
+              if (stats && !stats.error) tab.tokenStats = stats;
+            })
+            .catch((err) => {
+              console.warn("[saveSettingsFromModal] Failed refreshing token stats:", err);
+            })
+        );
       }
     }
-    if (tab.conversationId) {
-      try {
-        const stats = await callApi("get_conversation_token_stats", tab.conversationId);
-        if (stats && !stats.error) tab.tokenStats = stats;
-      } catch (err) {
-        console.warn("[saveSettingsFromModal] Failed refreshing token stats:", err);
-      }
-    }
-  }
+    await Promise.all(statsPromises);
 
-  syncAllPaneModelDropdowns();
-  syncAllPaneWebSearchButtons();
-  uiHooks.syncAllPaneAgentControls?.();
-  uiHooks.refreshPaneQuotaBanners?.();
-  renderTabs();
-  if (el.panesContainer) {
-    el.panesContainer.querySelectorAll(".provider-tag[data-provider-id]").forEach((tagEl) => {
-      const pid = tagEl.dataset.providerId || "";
-      const fallback = tagEl.dataset.providerName || "";
-      tagEl.textContent = resolveProviderDisplayName(pid, fallback).toUpperCase();
-    });
-    el.panesContainer.querySelectorAll(".chat-pane").forEach((paneEl) => {
-      const tabId = paneEl.dataset.tabId;
-      const t = state.tabs.find((item) => item.id === tabId);
-      if (t) {
-        renderTokenStats(paneEl, t.id, t.tokenStats || null);
-      }
-    });
+    syncAllPaneModelDropdowns();
+    syncAllPaneWebSearchButtons();
+    uiHooks.syncAllPaneAgentControls?.();
+    uiHooks.refreshPaneQuotaBanners?.();
+    uiHooks.scheduleNextEventPoll?.(40);
+    renderTabs();
+    if (el.panesContainer) {
+      el.panesContainer.querySelectorAll(".provider-tag[data-provider-id]").forEach((tagEl) => {
+        const pid = tagEl.dataset.providerId || "";
+        const fallback = tagEl.dataset.providerName || "";
+        tagEl.textContent = resolveProviderDisplayName(pid, fallback).toUpperCase();
+      });
+      forEachOpenPane((paneEl, t) => renderTokenStats(paneEl, t.id, t.tokenStats || null));
+    }
+  } catch (err) {
+    showNoticeDialog(`Failed to save settings: ${err?.message || err}`);
+  } finally {
+    isSavingSettings = false;
+    if (el.saveSettingsBtn) el.saveSettingsBtn.disabled = false;
   }
 }

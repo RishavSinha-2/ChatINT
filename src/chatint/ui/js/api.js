@@ -3,7 +3,7 @@
  * and dirty-tracked tab state persistence (`L3` & `R7`).
  */
 
-import { state } from "./state.js";
+import { normalizeAgentMode, state } from "./state.js";
 
 let isPageUnloading = false;
 let persistTabsTimer = null;
@@ -99,9 +99,10 @@ export function serializeTabsState() {
       thinkingLevel: t._preferredThinkingLevel || t.thinkingLevel,
       userSelectedModel: Boolean(t._userSelectedModel),
       userSelectedThinking: Boolean(t._userSelectedThinking),
+      userSelectedAgentMode: Boolean(t._userSelectedAgentMode),
       webSearchEnabled: Boolean(t.webSearchEnabled),
       agentEnabled: Boolean(t.agentEnabled),
-      agentMode: t.agentMode === "auto" ? "auto" : "manual",
+      agentMode: normalizeAgentMode(t.agentMode, "manual"),
       workspaceDir: String(t.workspaceDir || ""),
     })),
     activeTabId: state.activeTabId,

@@ -13,7 +13,14 @@ import {
   setPageUnloading,
   waitForPyWebView,
 } from "./js/api.js";
-import { applyTheme, copyText, showNoticeDialog, toggleTheme } from "./js/dialogs.js";
+import {
+  applyTheme,
+  copyText,
+  setupModalFocusManagement,
+  showNoticeDialog,
+  toggleTheme,
+  trapFocusInTopModal,
+} from "./js/dialogs.js";
 import {
   _isSafeUrl,
   _isTrustedAutoLoadImageUrl,
@@ -35,6 +42,7 @@ import {
   updateLiveApprovalCard,
   updateLiveToolTimeline,
   updatePaneQuotaBanner,
+  updatePaneScrollBottomBtn,
 } from "./js/panes.js";
 import {
   closeModelConfigModal,
@@ -73,7 +81,7 @@ let isPollingEvents = false;
 let eventPollTimer = null;
 
 function isAppActivelyBusy() {
-  if (state.tabs.some((t) => t.isStreaming)) return true;
+  if (state.tabs.some((t) => t.isStreaming || Boolean(t.pendingApproval))) return true;
   if (state.providers.some((p) => p.sync_status === "checking")) return true;
   return false;
 }
@@ -84,7 +92,8 @@ export function scheduleNextEventPoll(delayMs = null) {
     clearTimeout(eventPollTimer);
     eventPollTimer = null;
   }
-  const nextDelay = typeof delayMs === "number" ? delayMs : (isAppActivelyBusy() ? 35 : 250);
+  const idleDelay = document.hidden ? 5000 : 1500;
+  const nextDelay = typeof delayMs === "number" ? delayMs : (isAppActivelyBusy() ? 35 : idleDelay);
   eventPollTimer = setTimeout(pollPendingEventsOnce, nextDelay);
 }
 
@@ -95,13 +104,19 @@ async function pollPendingEventsOnce() {
     return;
   }
   isPollingEvents = true;
+  let receivedEvents = 0;
   try {
     const events = await callApi("get_pending_events");
     if (isPageUnloadingState()) return;
     if (Array.isArray(events) && events.length > 0) {
+      receivedEvents = events.length;
       for (const ev of events) {
         if (window.ChatIntUI && window.ChatIntUI.onStreamEvent) {
-          window.ChatIntUI.onStreamEvent(ev);
+          try {
+            window.ChatIntUI.onStreamEvent(ev);
+          } catch (evErr) {
+            console.error("[pollPendingEventsOnce] Event error:", evErr);
+          }
         }
       }
     }
@@ -109,7 +124,7 @@ async function pollPendingEventsOnce() {
     // Throttled or window closing
   } finally {
     isPollingEvents = false;
-    scheduleNextEventPoll();
+    scheduleNextEventPoll(receivedEvents > 0 && !isAppActivelyBusy() ? 250 : null);
   }
 }
 
@@ -131,6 +146,7 @@ uiHooks.refreshProviderAccessibility = refreshProviderAccessibility;
 uiHooks.syncAllPaneAgentControls = syncAllPaneAgentControls;
 uiHooks.updatePaneQuotaBanner = updatePaneQuotaBanner;
 uiHooks.refreshPaneQuotaBanners = refreshAllPaneQuotaBanners;
+uiHooks.updatePaneScrollBottomBtn = updatePaneScrollBottomBtn;
 uiHooks.updateLiveToolTimeline = updateLiveToolTimeline;
 uiHooks.updateLiveApprovalCard = updateLiveApprovalCard;
 
@@ -164,9 +180,6 @@ async function bootstrapData() {
     state.providers = data.providers || [];
     state.settings = { ...state.settings, ...(data.settings || {}) };
     state.conversations = data.conversations || [];
-    if (data.google_search_totals) {
-      state.googleSearchTotals = data.google_search_totals;
-    }
     if (Array.isArray(data.web_search_models)) {
       state.webSearchModels = normalizeWebSearchModelsClient(data.web_search_models);
     }
@@ -209,6 +222,9 @@ async function bootstrapData() {
             .slice(0, 5)
         : [];
       state.splitTabIds = validSplitIds.length > 0 ? validSplitIds : [state.activeTabId];
+      if (!state.splitTabIds.includes(state.activeTabId)) {
+        state.activeTabId = state.splitTabIds[0];
+      }
     } else {
       const initialTab = createTabObject();
       state.tabs = [initialTab];
@@ -250,19 +266,29 @@ function handleMarkdownLinkNavigation(e) {
 function importFileFromInput(file) {
   if (!file) return;
   if (file.size > MAX_IMPORT_BYTES) {
+    if (el.uploadChatFileInput) el.uploadChatFileInput.value = "";
     showNoticeDialog("Import file exceeds the 25 MB size limit.");
     return;
   }
   const reader = new FileReader();
-  reader.onload = async (event) => {
-    const content = event.target.result;
-    const res = await callApi("import_conversation_content", content, file.name);
-    if (res && res.conversation) {
-      handleImportedConversation(res.conversation);
-    } else if (res && res.error) {
-      showNoticeDialog(res.error);
-    }
+  reader.onerror = () => {
     if (el.uploadChatFileInput) el.uploadChatFileInput.value = "";
+    showNoticeDialog("Failed to read the selected import file.");
+  };
+  reader.onload = async (event) => {
+    try {
+      const content = event.target?.result;
+      const res = await callApi("import_conversation_content", content, file.name);
+      if (res && res.conversation) {
+        handleImportedConversation(res.conversation);
+      } else if (res && res.error) {
+        showNoticeDialog(res.error);
+      }
+    } catch (err) {
+      showNoticeDialog(`Failed to import conversation: ${err?.message || err}`);
+    } finally {
+      if (el.uploadChatFileInput) el.uploadChatFileInput.value = "";
+    }
   };
   reader.readAsText(file);
 }
@@ -295,17 +321,14 @@ function setupEventListeners() {
 
   window.addEventListener("beforeunload", () => {
     setPageUnloading(true);
-    // Disconnect active pane `_resizeObserver` instances cleanly on teardown (`L1`)
-    if (el.panesContainer) {
-      el.panesContainer.querySelectorAll(".chat-pane").forEach((pane) => {
-        if (pane._resizeObserver) {
-          pane._resizeObserver.disconnect();
-          pane._resizeObserver = null;
-        }
-      });
-    }
     disconnectPaneResizeObservers(el.panesContainer);
     flushTabsState();
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && !isPageUnloadingState()) {
+      scheduleNextEventPoll(20);
+    }
   });
 
   if (el.sidebarCollapseBtn) {
@@ -322,7 +345,35 @@ function setupEventListeners() {
   }
 
   if (el.newChatBtn) el.newChatBtn.onclick = () => createNewTab();
-  if (el.convSearchInput) el.convSearchInput.oninput = () => renderConversationsList();
+  const syncSearchClearVisibility = () => {
+    if (el.convSearchClearBtn && el.convSearchInput) {
+      el.convSearchClearBtn.style.display = el.convSearchInput.value ? "inline-flex" : "none";
+    }
+  };
+  if (el.convSearchInput) {
+    el.convSearchInput.oninput = () => {
+      syncSearchClearVisibility();
+      renderConversationsList();
+    };
+    el.convSearchInput.onkeydown = (e) => {
+      if (e.key === "Escape" && el.convSearchInput.value) {
+        e.preventDefault();
+        e.stopPropagation();
+        el.convSearchInput.value = "";
+        syncSearchClearVisibility();
+        renderConversationsList();
+      }
+    };
+  }
+  if (el.convSearchClearBtn) {
+    el.convSearchClearBtn.onclick = () => {
+      if (!el.convSearchInput) return;
+      el.convSearchInput.value = "";
+      syncSearchClearVisibility();
+      renderConversationsList();
+      el.convSearchInput.focus();
+    };
+  }
   if (el.uploadChatBtn) el.uploadChatBtn.onclick = openUploadChat;
   if (el.uploadChatFileInput) {
     el.uploadChatFileInput.onchange = (e) => {
@@ -377,6 +428,7 @@ function setupEventListeners() {
       const acc = thinkHdr.closest(".thinking-accordion");
       if (acc) {
         acc.classList.toggle("collapsed");
+        acc.dataset.userToggled = "1";
         return;
       }
     }
@@ -393,6 +445,8 @@ function setupEventListeners() {
 
     const blockedImgBtn = e.target.closest(".blocked-external-image");
     if (blockedImgBtn) {
+      e.preventDefault();
+      e.stopPropagation();
       const rawSrc = (blockedImgBtn.getAttribute("data-external-src") || "").trim();
       const rawAlt = blockedImgBtn.getAttribute("data-external-alt") || "";
       if (_isSafeUrl(rawSrc, false)) {
@@ -409,6 +463,23 @@ function setupEventListeners() {
     handleMarkdownLinkNavigation(e);
   });
 
+  document.addEventListener("keydown", (e) => {
+    if (e.isComposing || (e.key !== "Enter" && e.key !== " ")) return;
+    const t = e.target;
+    if (!(t instanceof HTMLElement)) return;
+    const headerTrigger = t.closest(".thinking-accordion-header, .tool-timeline-header, .token-stats-summary");
+    if (headerTrigger && t === headerTrigger) {
+      e.preventDefault();
+      headerTrigger.click();
+      return;
+    }
+    const rowTrigger = t.closest(".conversation-item, .tab-item, .all-tabs-popover-item");
+    if (rowTrigger && t === rowTrigger) {
+      e.preventDefault();
+      rowTrigger.click();
+    }
+  });
+
   // Intercept middle-click (`auxclick`) on links so WebView2 never navigates or opens raw local windows (`C1`)
   document.addEventListener("auxclick", (e) => {
     if (e.button === 1) {
@@ -417,38 +488,20 @@ function setupEventListeners() {
   });
 
   // Master Settings Tabs
-  if (el.masterTabGeneral) {
-    el.masterTabGeneral.onclick = () => {
-      saveWebSearchTabInputs();
-      saveActiveProviderInputs();
-      if (state.settingsBuffer) state.settingsBuffer.masterSettingsTab = "general";
-      state.masterSettingsTab = "general";
-      updateMasterTabsUI();
-      renderSettingsContent();
-    };
-  }
-
-  if (el.masterTabProviders) {
-    el.masterTabProviders.onclick = () => {
-      saveGeneralTabInputs();
-      saveWebSearchTabInputs();
-      if (state.settingsBuffer) state.settingsBuffer.masterSettingsTab = "providers";
-      state.masterSettingsTab = "providers";
-      updateMasterTabsUI();
-      renderSettingsContent();
-    };
-  }
-
-  if (el.masterTabWebSearch) {
-    el.masterTabWebSearch.onclick = () => {
-      saveGeneralTabInputs();
-      saveActiveProviderInputs();
-      if (state.settingsBuffer) state.settingsBuffer.masterSettingsTab = "websearch";
-      state.masterSettingsTab = "websearch";
-      updateMasterTabsUI();
-      renderSettingsContent();
-    };
-  }
+  const switchMasterSettingsTab = (targetTab) => {
+    const curMaster = state.settingsBuffer ? state.settingsBuffer.masterSettingsTab : state.masterSettingsTab;
+    if (curMaster === targetTab) return;
+    saveGeneralTabInputs();
+    saveWebSearchTabInputs();
+    saveActiveProviderInputs();
+    if (state.settingsBuffer) state.settingsBuffer.masterSettingsTab = targetTab;
+    state.masterSettingsTab = targetTab;
+    updateMasterTabsUI();
+    renderSettingsContent();
+  };
+  if (el.masterTabGeneral) el.masterTabGeneral.onclick = () => switchMasterSettingsTab("general");
+  if (el.masterTabProviders) el.masterTabProviders.onclick = () => switchMasterSettingsTab("providers");
+  if (el.masterTabWebSearch) el.masterTabWebSearch.onclick = () => switchMasterSettingsTab("websearch");
 
   if (el.saveSettingsBtn) el.saveSettingsBtn.onclick = saveSettingsFromModal;
   document.querySelectorAll(".close-modal-btn").forEach((btn) => {
@@ -499,32 +552,16 @@ function setupEventListeners() {
     };
   }
 
-  // Track and restore opener focus across all modal overlays (including nested modals)
-  if (typeof MutationObserver === "function") {
-    document.querySelectorAll(".modal-overlay").forEach((overlay) => {
-      let wasOpen = overlay.classList.contains("open");
-      let openerEl = null;
-      new MutationObserver(() => {
-        const isOpen = overlay.classList.contains("open");
-        if (isOpen && !wasOpen) {
-          const active = document.activeElement;
-          if (active instanceof HTMLElement && !overlay.contains(active)) {
-            openerEl = active;
-          }
-        } else if (!isOpen && wasOpen) {
-          if (openerEl && openerEl.isConnected) {
-            openerEl.focus();
-          }
-          openerEl = null;
-        }
-        wasOpen = isOpen;
-      }).observe(overlay, { attributes: true, attributeFilter: ["class"] });
-    });
-  }
+  // Track, initialize, and restore focus across all modal overlays (including nested modals)
+  setupModalFocusManagement();
 
-  // Global Keyboard Shortcuts (`NEW-L2`)
+  // Global Keyboard Shortcuts (`NEW-L2`) & Modal Focus Trapping
   window.addEventListener("keydown", (e) => {
     if (e.isComposing) return;
+
+    if (e.key === "Tab" && trapFocusInTopModal(e)) {
+      return;
+    }
 
     if (e.key === "Escape") {
       // Do NOT close modals when Escape was pressed on a `<select>` dropdown
@@ -546,10 +583,6 @@ function setupEventListeners() {
         closeModelConfigModal(false);
         return;
       }
-      if (el.allTabsPopover && el.allTabsPopover.classList.contains("open")) {
-        el.allTabsPopover.classList.remove("open");
-        return;
-      }
       if (el.exportModal && el.exportModal.classList.contains("open")) {
         el.exportModal.classList.remove("open");
         return;
@@ -560,6 +593,17 @@ function setupEventListeners() {
       }
       if (el.convSettingsModal && el.convSettingsModal.classList.contains("open")) {
         el.convSettingsModal.classList.remove("open");
+        return;
+      }
+      if (el.allTabsPopover && el.allTabsPopover.classList.contains("open")) {
+        el.allTabsPopover.classList.remove("open");
+        el.allTabsMenuBtn?.focus();
+        return;
+      }
+      const activeTab = state.tabs.find((t) => t.id === state.activeTabId);
+      if (activeTab && activeTab.isStreaming) {
+        e.preventDefault();
+        callApi("stop_streaming", activeTab.id, activeTab.activeStreamId || null).catch(() => {});
       }
     } else if (!document.querySelector(".modal-overlay.open") && !e.altKey) {
       const keyLower = String(e.key || "").toLowerCase();

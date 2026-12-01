@@ -3,7 +3,7 @@
  */
 
 import { callApi } from "./api.js";
-import { el, renderIcons, state } from "./state.js";
+import { el, escapeHtml, renderIcons, state } from "./state.js";
 
 let activeDialogResolve = null;
 const dialogQueue = [];
@@ -25,8 +25,16 @@ function _enqueueDialog(openFn) {
 export function closeAppDialog(result) {
   if (!el.appDialogModal) return;
   el.appDialogModal.classList.remove("open");
+  if (el.appDialogDetails) {
+    el.appDialogDetails.style.display = "none";
+    el.appDialogDetails.innerHTML = "";
+  }
   if (el.appDialogInput) el.appDialogInput.onkeydown = null;
   if (el.appDialogCancelBtn) el.appDialogCancelBtn.onclick = null;
+  if (el.appDialogAltBtn) {
+    el.appDialogAltBtn.style.display = "none";
+    el.appDialogAltBtn.onclick = null;
+  }
   if (el.appDialogOkBtn) el.appDialogOkBtn.onclick = null;
   if (activeDialogResolve) {
     const resolve = activeDialogResolve;
@@ -38,8 +46,20 @@ export function closeAppDialog(result) {
   }
 }
 
+function _resetStandardDialogChrome() {
+  if (el.appDialogDetails) {
+    el.appDialogDetails.style.display = "none";
+    el.appDialogDetails.innerHTML = "";
+  }
+  if (el.appDialogAltBtn) {
+    el.appDialogAltBtn.style.display = "none";
+    el.appDialogAltBtn.onclick = null;
+  }
+}
+
 export function showNoticeDialog(message) {
   return _enqueueDialog(() => {
+    _resetStandardDialogChrome();
     el.appDialogMessage.textContent = message;
     el.appDialogInput.style.display = "none";
     el.appDialogInput.onkeydown = null;
@@ -56,6 +76,7 @@ export function showNoticeDialog(message) {
 
 export function showConfirmDialog(message, confirmLabel = "Delete", isDanger = true) {
   return _enqueueDialog(() => {
+    _resetStandardDialogChrome();
     el.appDialogMessage.textContent = message;
     el.appDialogInput.style.display = "none";
     el.appDialogInput.onkeydown = null;
@@ -73,6 +94,7 @@ export function showConfirmDialog(message, confirmLabel = "Delete", isDanger = t
 
 export function showPromptDialog(message, defaultValue = "", placeholder = "") {
   return _enqueueDialog(() => {
+    _resetStandardDialogChrome();
     el.appDialogMessage.textContent = message;
     el.appDialogInput.style.display = "block";
     el.appDialogInput.value = defaultValue || "";
@@ -96,6 +118,58 @@ export function showPromptDialog(message, defaultValue = "", placeholder = "") {
         submitPrompt();
       }
     };
+  });
+}
+
+export function showFileReversalDialog(previewData, actionLabel = "Regenerate response") {
+  return _enqueueDialog(() => {
+    _resetStandardDialogChrome();
+    const files = Array.isArray(previewData?.files) ? previewData.files : [];
+    const opCount = Number(previewData?.op_count || files.length || 0);
+    el.appDialogMessage.textContent =
+      `${actionLabel} removes messages that modified ${files.length} workspace file${files.length === 1 ? "" : "s"} ` +
+      `(${opCount} operation${opCount === 1 ? "" : "s"}). Revert those file changes bottom-up to this message?`;
+    el.appDialogInput.style.display = "none";
+    el.appDialogInput.onkeydown = null;
+
+    if (el.appDialogDetails) {
+      el.appDialogDetails.innerHTML = `<div class="file-reversal-list">${files
+        .map((f) => {
+          const stepsText = Number(f.step_count || 1) > 1 ? ` (${f.step_count} steps)` : "";
+          const conflictHtml = f.conflict
+            ? `<div class="file-reversal-conflict">${escapeHtml(
+                f.conflict_reason || "File changed on disk since last AI edit"
+              )}</div>`
+            : "";
+          return `
+            <div class="file-reversal-item${f.conflict ? " has-conflict" : ""}">
+              <div class="file-reversal-row">
+                <code class="file-reversal-path">${escapeHtml(f.rel_path || "")}</code>
+                <span class="file-reversal-action">${escapeHtml((f.action || "Restore") + stepsText)}</span>
+              </div>
+              ${conflictHtml}
+            </div>`;
+        })
+        .join("")}</div>`;
+      el.appDialogDetails.style.display = "block";
+    }
+
+    el.appDialogCancelBtn.style.display = "inline-flex";
+    el.appDialogCancelBtn.textContent = "Cancel";
+    el.appDialogCancelBtn.onclick = () => closeAppDialog("cancel");
+
+    if (el.appDialogAltBtn) {
+      el.appDialogAltBtn.style.display = "inline-flex";
+      el.appDialogAltBtn.textContent = "Keep Files & Proceed";
+      el.appDialogAltBtn.onclick = () => closeAppDialog("keep");
+    }
+
+    el.appDialogOkBtn.textContent = "Revert Files & Proceed";
+    el.appDialogOkBtn.className = "btn-danger";
+    el.appDialogOkBtn.onclick = () => closeAppDialog("revert");
+
+    el.appDialogModal.classList.add("open");
+    setTimeout(() => el.appDialogOkBtn.focus(), 20);
   });
 }
 
@@ -170,4 +244,87 @@ export function copyText(text, btnElement) {
   } else {
     fallbackCopy(text, showFeedback);
   }
+}
+
+export function getFocusableElements(root) {
+  if (!root) return [];
+  const selector = 'a[href], button:not(:disabled), input:not(:disabled):not([type="hidden"]), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
+  return Array.from(root.querySelectorAll(selector)).filter((node) => {
+    if (node.closest('[style*="display: none"], [style*="display:none"], [hidden]')) return false;
+    const st = window.getComputedStyle ? window.getComputedStyle(node) : null;
+    return !st || (st.display !== "none" && st.visibility !== "hidden");
+  });
+}
+
+export function getTopmostOpenModal() {
+  const openModals = Array.from(document.querySelectorAll(".modal-overlay.open"));
+  if (openModals.length === 0) return null;
+  openModals.sort((a, b) => {
+    const za = Number(window.getComputedStyle(a).zIndex || 0) || 0;
+    const zb = Number(window.getComputedStyle(b).zIndex || 0) || 0;
+    return za - zb;
+  });
+  return openModals[openModals.length - 1];
+}
+
+export function trapFocusInTopModal(e) {
+  const topModal = getTopmostOpenModal();
+  if (!topModal) return false;
+  const focusables = getFocusableElements(topModal);
+  if (focusables.length > 0) {
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement;
+    if (e.shiftKey) {
+      if (!topModal.contains(active) || active === first) {
+        e.preventDefault();
+        last.focus();
+      }
+    } else if (!topModal.contains(active) || active === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
+  return true;
+}
+
+export function setupModalFocusManagement() {
+  if (typeof MutationObserver !== "function") return;
+  document.querySelectorAll(".modal-overlay").forEach((overlay) => {
+    let wasOpen = overlay.classList.contains("open");
+    let openerEl = null;
+    new MutationObserver(() => {
+      const isOpen = overlay.classList.contains("open");
+      if (isOpen && !wasOpen) {
+        const active = document.activeElement;
+        if (active instanceof HTMLElement && !overlay.contains(active)) {
+          openerEl = active;
+        }
+        const ensureEntryFocus = () => {
+          if (overlay.classList.contains("open") && !overlay.contains(document.activeElement)) {
+            const focusables = getFocusableElements(overlay);
+            if (focusables.length > 0) focusables[0].focus();
+          }
+        };
+        if (typeof requestAnimationFrame === "function") requestAnimationFrame(ensureEntryFocus);
+        else setTimeout(ensureEntryFocus, 20);
+      } else if (!isOpen && wasOpen) {
+        if (openerEl && openerEl.isConnected && !openerEl.disabled) {
+          openerEl.focus();
+        } else {
+          const topRemaining = getTopmostOpenModal();
+          if (topRemaining) {
+            const focusables = getFocusableElements(topRemaining);
+            if (focusables.length > 0) focusables[0].focus();
+          } else {
+            const activeInput = state.activeTabId ? document.getElementById(`input-${state.activeTabId}`) : null;
+            if (activeInput) activeInput.focus();
+            else if (el.globalSettingsBtn) el.globalSettingsBtn.focus();
+          }
+        }
+        openerEl = null;
+      }
+      wasOpen = isOpen;
+    }).observe(overlay, { attributes: true, attributeFilter: ["class"] });
+  });
 }
