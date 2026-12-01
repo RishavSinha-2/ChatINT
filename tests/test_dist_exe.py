@@ -20,7 +20,7 @@ def _resolve_dist_exe() -> Path:
         matches = sorted(dist_root.glob("**/ChatInt.exe"), key=lambda p: p.stat().st_mtime, reverse=True)
         if matches:
             return matches[0]
-    return Path("dist/v0.5.3/ChatInt.exe")
+    return Path("dist/v0.6.0/ChatInt.exe")
 
 
 DIST_EXE = _resolve_dist_exe()

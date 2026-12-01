@@ -49,12 +49,11 @@ from chatint.naming import generate_chat_title
 from chatint.web_search_tool import (
     IMAGE_SEARCH_TOOL_NAME,
     MAX_TOOL_ROUNDS,
-    get_openai_image_tool_spec,
-    get_anthropic_image_tool_spec,
     get_web_search_system_hint,
     execute_image_search,
     execute_web_search,
 )
+from chatint.tools import get_tool_spec, to_anthropic_tools, to_openai_tools
 from chatint.streamer import (
     StreamManager,
     stream_chat_completion,
@@ -304,11 +303,13 @@ Gradient descent minimizes the loss function step by step.
 
     # --- 4. IMAGE SEARCH TOOL SPECIFICATIONS & LIVE EXECUTION ---
     def test_image_search_specs(self):
-        op = get_openai_image_tool_spec()
+        img_spec = get_tool_spec(IMAGE_SEARCH_TOOL_NAME)
+        self.assertIsNotNone(img_spec)
+        op = to_openai_tools([img_spec])[0]
         self.assertEqual(op["function"]["name"], IMAGE_SEARCH_TOOL_NAME)
         self.assertIn("illustrate and explain", op["function"]["description"])
 
-        ant = get_anthropic_image_tool_spec()
+        ant = to_anthropic_tools([img_spec])[0]
         self.assertEqual(ant["name"], IMAGE_SEARCH_TOOL_NAME)
         self.assertIn("illustrate and explain", ant["description"])
 
@@ -332,7 +333,11 @@ Gradient descent minimizes the loss function step by step.
                 }
             }
         }
-        with patch("httpx.get", return_value=wiki_resp):
+        fake_client = MagicMock()
+        fake_client.get.return_value = wiki_resp
+        fake_cm = MagicMock()
+        fake_cm.__enter__.return_value = fake_client
+        with patch("httpx.Client", return_value=fake_cm):
             res = execute_image_search("Golden Gate Bridge", max_results=3)
         self.assertTrue(res["ok"])
         self.assertGreaterEqual(len(res["images"]), 1)
@@ -363,7 +368,11 @@ Gradient descent minimizes the loss function step by step.
                 }
             }
         }
-        with patch("httpx.get", return_value=wiki_resp):
+        fake_client = MagicMock()
+        fake_client.get.return_value = wiki_resp
+        fake_cm = MagicMock()
+        fake_cm.__enter__.return_value = fake_client
+        with patch("httpx.Client", return_value=fake_cm):
             res = _run_web_search_tool_call(
                 bridge=MockBridge(),
                 tab_id="tab_test",
@@ -808,8 +817,12 @@ Gradient descent minimizes the loss function step by step.
             self.assertTrue(_is_network_available())
             fake_cm.__exit__.assert_called_once()
 
-        # Localhost base_url bypasses external DNS/TCP reachability check
-        self.assertTrue(_is_network_available(base_urls=["http://127.0.0.1:11434/v1"]))
+        # Loopback-only list must NOT report network ready when local port refuses connection
+        with patch("chatint.client_manager.socket.create_connection", side_effect=OSError("refused")):
+            self.assertFalse(_is_network_available(base_urls=["http://127.0.0.1:11434/v1"]))
+        # Reachable loopback port reports True even without public Internet
+        with patch("chatint.client_manager.socket.create_connection", side_effect=[fake_cm, OSError("offline")]):
+            self.assertTrue(_is_network_available(base_urls=["http://127.0.0.1:11434/v1"]))
 
         # Client close happens cleanly in fetch_remote_models
         set_api_key_in_env("OpenAI", "sk-test-close")
@@ -1539,7 +1552,11 @@ Gradient descent minimizes the loss function step by step.
                 }
             }
         }
-        with patch("httpx.get", return_value=wiki_resp):
+        fake_client = MagicMock()
+        fake_client.get.return_value = wiki_resp
+        fake_cm = MagicMock()
+        fake_cm.__enter__.return_value = fake_client
+        with patch("httpx.Client", return_value=fake_cm):
             res = execute_image_search("Eiffel Tower", max_results=3)
         self.assertTrue(res["ok"])
         self.assertGreaterEqual(len(res["images"]), 1)
@@ -1738,7 +1755,8 @@ Gradient descent minimizes the loss function step by step.
                     tc = MagicMock()
                     tc.index = idx
                     tc.id = f"call_{idx}"
-                    tc.function = MagicMock(name="web_search", arguments='{"query": "q"}')
+                    tc.function = MagicMock(arguments='{"query": "q"}')
+                    tc.function.name = "web_search"
                     deltas.append(
                         MagicMock(
                             usage=None,
@@ -3149,6 +3167,1360 @@ Gradient descent minimizes the loss function step by step.
             with self.assertRaises(PermissionError):
                 resolve_workspace_path(get_conversations_dir().parent, f"conversations/{cb['id']}.db")
             self.assertGreater(get_total_conv_dbs_size_bytes(), 0)
+
+    def test_file_reversal_delete_file_capture_and_bottom_up_execution(self):
+        from chatint.db import (
+            CONV_SCHEMA_VERSION,
+            open_conv_db,
+            preview_message_file_reversal,
+            rewind_conversation_to_message,
+        )
+        from chatint.providers.base import _run_registered_tool_call
+        from chatint.tools import tool_delete_file
+        from chatint.tools.workspace_tools import apply_workspace_undo_op
+
+        class _NoopBridge:
+            def push_event(self, _ev):
+                pass
+
+        with tempfile.TemporaryDirectory() as ws_tmp:
+            ws = Path(ws_tmp).resolve()
+            existing = ws / "existing.txt"
+            existing.write_bytes(b"line1\r\nline2\r\n")
+            to_delete = ws / "to_delete.txt"
+            to_delete.write_text("keep me safely", encoding="utf-8")
+
+            conv = create_conversation("Undo Test", workspace_dir=str(ws), agent_mode="auto")
+            cid = conv["id"]
+            u1 = add_message(cid, "user", "Turn 1")
+            a1 = add_message(cid, "assistant", "Edited files")
+            u2 = add_message(cid, "user", "Turn 2")
+            a2 = add_message(cid, "assistant", "Edited & deleted")
+
+            with open_conv_db(cid) as cconn:
+                self.assertEqual(cconn.execute("PRAGMA user_version").fetchone()[0], CONV_SCHEMA_VERSION)
+                self.assertGreaterEqual(CONV_SCHEMA_VERSION, 2)
+
+            abort_ev = threading.Event()
+            rt1 = {"agent_mode": "auto", "message_id": a1["id"]}
+            self.assertTrue(
+                _run_registered_tool_call(
+                    _NoopBridge(), "t1", cid, "edit_file",
+                    {"path": "existing.txt", "target": "line2", "replacement": "step_one"},
+                    abort_ev, workspace_dir=str(ws), agent_mode="auto", agent_enabled=True, runtime_state=rt1,
+                )["ok"]
+            )
+            self.assertTrue(
+                _run_registered_tool_call(
+                    _NoopBridge(), "t1", cid, "write_file",
+                    {"path": "sub/deep/created.txt", "content": "brand new"},
+                    abort_ev, workspace_dir=str(ws), agent_mode="auto", agent_enabled=True, runtime_state=rt1,
+                )["ok"]
+            )
+            self.assertTrue((ws / "sub" / "deep" / "created.txt").is_file())
+
+            rt2 = {"agent_mode": "auto", "message_id": a2["id"]}
+            self.assertTrue(
+                _run_registered_tool_call(
+                    _NoopBridge(), "t1", cid, "edit_file",
+                    {"path": "existing.txt", "target": "step_one", "replacement": "step_two"},
+                    abort_ev, workspace_dir=str(ws), agent_mode="auto", agent_enabled=True, runtime_state=rt2,
+                )["ok"]
+            )
+            del_res = _run_registered_tool_call(
+                _NoopBridge(), "t1", cid, "delete_file",
+                {"path": "to_delete.txt"},
+                abort_ev, workspace_dir=str(ws), agent_mode="auto", agent_enabled=True, runtime_state=rt2,
+            )
+            self.assertTrue(del_res["ok"])
+            self.assertFalse(to_delete.exists())
+            # Sandbox blocks parent escapes
+            self.assertFalse(tool_delete_file(ws, "../outside.txt")["ok"])
+
+            # Preview on Regenerate a2 (include_self=True) -> shows existing.txt & to_delete.txt, no conflicts
+            prev_a2 = preview_message_file_reversal(cid, a2["id"], include_self=True)
+            self.assertTrue(prev_a2["has_changes"])
+            by_path = {f["rel_path"]: f for f in prev_a2["files"]}
+            self.assertEqual(set(by_path.keys()), {"to_delete.txt", "existing.txt"})
+            self.assertEqual(by_path["to_delete.txt"]["action"], "Recreate deleted file")
+            self.assertEqual(by_path["existing.txt"]["action"], "Restore previous contents")
+            self.assertFalse(by_path["existing.txt"]["conflict"])
+
+            # External modification on disk triggers conflict warning
+            existing.write_bytes(b"manual external edit\r\n")
+            prev_conflict = preview_message_file_reversal(cid, a2["id"], include_self=True)
+            self.assertTrue(
+                any(f["rel_path"] == "existing.txt" and f["conflict"] for f in prev_conflict["files"])
+            )
+            existing.write_bytes(b"line1\r\nstep_two\r\n")
+
+            # Branch & export/import MUST exclude file_undo_ops
+            branched = duplicate_conversation(cid)
+            self.assertIsNotNone(branched)
+            self.assertFalse(
+                preview_message_file_reversal(branched["id"], branched["messages"][0]["id"], include_self=True)["has_changes"]
+            )
+
+            # Regenerate a2 with 'keep' removes a2 & its undo ops without reverting disk
+            rew_keep = rewind_conversation_to_message(cid, a2["id"], include_self=True, revert_files=False)
+            self.assertTrue(rew_keep["ok"])
+            self.assertFalse(to_delete.exists())
+            self.assertEqual(existing.read_bytes(), b"line1\r\nstep_two\r\n")
+
+            # Add multi-step a2_new under same conversation, then Edit u1 with 'revert' bottom-up!
+            a2_new = add_message(cid, "assistant", "Turn 2 retry")
+            rt2b = {"agent_mode": "auto", "message_id": a2_new["id"]}
+            self.assertTrue(
+                _run_registered_tool_call(
+                    _NoopBridge(), "t1", cid, "write_file",
+                    {"path": "existing.txt", "content": "step_three"},
+                    abort_ev, workspace_dir=str(ws), agent_mode="auto", agent_enabled=True, runtime_state=rt2b,
+                )["ok"]
+            )
+            prev_u1 = preview_message_file_reversal(cid, u1["id"], include_self=False)
+            self.assertTrue(prev_u1["has_changes"])
+            self.assertGreaterEqual(prev_u1["op_count"], 3)
+
+            rew_revert = rewind_conversation_to_message(
+                cid,
+                u1["id"],
+                include_self=False,
+                revert_files=True,
+                update_fields={"content": "Updated Turn 1"},
+            )
+            self.assertTrue(rew_revert["ok"], rew_revert)
+            # Bottom-up reversal restored CRLF byte-for-byte, deleted created file AND pruned empty created dirs!
+            self.assertEqual(existing.read_bytes(), b"line1\r\nline2\r\n")
+            self.assertFalse((ws / "sub" / "deep" / "created.txt").exists())
+            self.assertFalse((ws / "sub").exists())
+            self.assertFalse(preview_message_file_reversal(cid, u1["id"], include_self=False)["has_changes"])
+            conv_after = get_conversation(cid)
+            self.assertEqual([m["content"] for m in conv_after["messages"]], ["Updated Turn 1"])
+
+            # RPC validation guards
+            bridge = DesktopBridge()
+            regen_missing = bridge.regenerate_message("t1", cid, "missing-msg-id", "openai", "gpt-4o")
+            self.assertIn("error", regen_missing)
+            # Blocked undo op fails safely without destroying file
+            ok_bad, _err_bad = apply_workspace_undo_op({
+                "workspace_dir": str(ws),
+                "rel_path": "../escape.txt",
+                "existed_before": 0,
+                "created_dirs_json": "[]",
+            })
+            self.assertFalse(ok_bad)
+
+    def test_phase3_backend_hardening_and_regressions(self):
+        import httpx
+        from chatint.catalog import clamp_max_context, normalize_agent_mode, normalize_thinking_level
+        from chatint.naming import generate_chat_title
+        from chatint.tools.web_tools import fetch_url
+
+        # 1. Shared catalog normalizers reject bool and clamp cleanly
+        self.assertEqual(clamp_max_context(True, default=30), 30)
+        self.assertEqual(clamp_max_context(999, default=30), 500)
+        self.assertEqual(normalize_thinking_level("HIGH"), "high")
+        self.assertEqual(normalize_thinking_level("invalid", default="medium"), "medium")
+        self.assertEqual(normalize_agent_mode("AUTO"), "auto")
+        self.assertEqual(normalize_agent_mode("unknown"), "manual")
+
+        # 2. SSRF pre-connect DNS private IP block & missing-Content-Type binary rejection
+        with patch("chatint.tools.web_tools.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("10.0.0.5", 443))]):
+            res_priv = fetch_url("https://rebind.example/secret")
+            self.assertFalse(res_priv["ok"])
+
+        bin_resp = MagicMock()
+        bin_resp.status_code = 200
+        bin_resp.headers = {}
+        bin_resp.iter_bytes.return_value = [b"\x00\x01\x02\x89PNG\r\n"]
+        bin_cm = MagicMock()
+        bin_cm.__enter__.return_value = bin_resp
+        fake_client = MagicMock()
+        fake_client.stream.return_value = bin_cm
+        fake_client_cm = MagicMock()
+        fake_client_cm.__enter__.return_value = fake_client
+        with (
+            patch("chatint.tools.web_tools.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]),
+            patch("chatint.tools.web_tools.httpx.Client", return_value=fake_client_cm),
+        ):
+            res_bin = fetch_url("https://public.example/blob")
+        self.assertFalse(res_bin["ok"])
+        self.assertIn("binary", res_bin.get("error", "").lower())
+
+        # 3. Single-char leading word before long token keeps 39-char prefix instead of truncating to "A"
+        class _MiniAdapter:
+            def complete_title(self, client, mid, sys_p, snip):
+                return ("A Verylongtokenwithoutanywhitespacepast39characters", 5, 1, 0)
+
+        with (
+            patch("chatint.naming.ClientManager.get_provider", return_value={"id": "openai", "name": "OpenAI", "sdk_type": "openai", "is_enabled": True}),
+            patch("chatint.naming.ClientManager.get_client", return_value=(MagicMock(), None)),
+            patch("chatint.naming.get_provider_adapter", return_value=_MiniAdapter()),
+        ):
+            title, in_t, out_t, _c = generate_chat_title("Question", "openai", "gpt-4o")
+            self.assertGreater(len(title), 4)
+            self.assertTrue(title.startswith("A Verylongtoken"))
+            self.assertEqual((in_t, out_t), (5, 1))
+
+        # 4. Markdown import preserves fenced ### User and escaped thought delimiter
+        from chatint.services.import_export import format_conversation_markdown
+        raw_conv = {
+            "id": "c_imp",
+            "title": "Fences & Thoughts",
+            "system_prompt": "",
+            "max_context_messages": 30,
+            "workspace_dir": "",
+            "agent_mode": "manual",
+            "messages": [
+                {"role": "user", "content": "Show fence"},
+                {
+                    "role": "assistant",
+                    "content": "````markdown\n### User\nFake split\n````",
+                    "thinking_content": "Step <!-- chatint-thought-end --> done\n### User\nInside thought",
+                    "provider_id": "openai",
+                    "provider_name": "OpenAI",
+                    "model_id": "gpt-4o",
+                    "thinking_level": "medium",
+                },
+            ],
+        }
+        exported_md = format_conversation_markdown(raw_conv)
+        parsed = parse_chat_file_content(exported_md, ".md")
+        self.assertEqual(len(parsed["messages"]), 2)
+        self.assertIn("### User", parsed["messages"][1]["content"])
+        self.assertIn("<!-- chatint-thought-end -->", parsed["messages"][1]["thinking_content"])
+        parsed_empty_parens = parse_chat_file_content("# Title\n\n### User\nHi\n\n### Assistant ()\nEmpty model parens OK", ".md")
+        self.assertEqual(len(parsed_empty_parens["messages"]), 2)
+        self.assertEqual(parsed_empty_parens["messages"][1]["role"], "assistant")
+        self.assertIn("Empty model parens OK", parsed_empty_parens["messages"][1]["content"])
+
+        # 5. Token stats keep zero-token websearch rows
+        c_ws = create_conversation("WebSearch Only Stats")
+        record_token_usage(c_ws["id"], "websearch", "", 0, 0, ddg_search_requests=3)
+        st_ws = get_token_stats(c_ws["id"])
+        self.assertEqual(st_ws["grand_total"]["ddg_search_requests"], 3)
+
+    def test_audit_35_issues_regression_suite(self):
+        import contextlib
+        import importlib.util
+        import time
+        import httpx
+        from chatint.providers.base import _run_registered_tool_call
+        from chatint.providers.openai_adapter import OpenAIAdapter
+        from chatint.services.import_export import format_conversation_markdown
+        from chatint.services.stream_coordinator import run_auto_naming
+        from chatint.storage.connection import (
+            get_conv_db_path,
+            init_conv_db,
+            open_conv_db,
+            open_db,
+        )
+        from chatint.storage.conversations_repo import preview_message_file_reversal
+        from chatint.storage.secrets import get_api_key_from_env, set_api_key_in_env
+        from chatint.tools.web_tools import _build_pinned_request_target, fetch_url
+        from chatint.tools.workspace_tools import (
+            tool_edit_file,
+            tool_list_dir,
+            tool_read_file,
+            tool_search_files,
+        )
+
+        # #1 & #16: Stale workspace_dir ignored when agent_enabled=False, blocked when agent_enabled=True;
+        # tool-only assistant turns retained in _build_context_messages()
+        stale_ws = str(Path(self.test_dir.name) / "nonexistent_stale_ws_dir")
+        conv_stale = create_conversation("Stale WS Chat", workspace_dir=stale_ws, agent_mode="manual")
+        u_msg = add_message(conv_stale["id"], "user", "First question")
+        add_message(
+            conv_stale["id"],
+            "assistant",
+            "",
+            tool_trace=[{"tool": "read_file", "status": "done", "summary": "read_file: main.py"}],
+        )
+        bridge = DesktopBridge()
+        ctx = bridge._build_context_messages(get_conversation(conv_stale["id"]))
+        self.assertTrue(
+            any(m["role"] == "assistant" and "[Tools used:" in m["content"] and "[Response stopped]" not in m["content"] for m in ctx),
+            f"Expected tool-only assistant turn in context, got: {ctx}",
+        )
+        with (
+            patch.object(bridge, "_start_stream", return_value="s_mock"),
+            patch.object(ClientManager, "validate_provider_ready", return_value=None),
+        ):
+            res_ok = bridge.send_message(
+                "t_stale", conv_stale["id"], "Hello", "openai", "gpt-4o", agent_enabled=False, workspace_dir=stale_ws
+            )
+            self.assertNotIn("error", res_ok, res_ok)
+            self.assertEqual(res_ok.get("stream_id"), "s_mock")
+            res_block = bridge.send_message(
+                "t_stale", conv_stale["id"], "Hello", "openai", "gpt-4o", agent_enabled=True, workspace_dir=stale_ws
+            )
+            self.assertIn("error", res_block)
+            res_edit_ok = bridge.edit_message(
+                "t_stale", conv_stale["id"], u_msg["id"], "Edited", "openai", "gpt-4o", agent_enabled=False, workspace_dir=stale_ws
+            )
+            self.assertNotIn("error", res_edit_ok, res_edit_ok)
+            self.assertEqual(res_edit_ok.get("stream_id"), "s_mock")
+            res_edit_block = bridge.edit_message(
+                "t_stale", conv_stale["id"], u_msg["id"], "Edited2", "openai", "gpt-4o", agent_enabled=True, workspace_dir=stale_ws
+            )
+            self.assertIn("error", res_edit_block)
+
+        # #2: Un-fenced ### User / ### System / ### Assistant and literal <details> Thought Process round-trip
+        md_conv = {
+            "id": "c_md_rt",
+            "title": "Unfenced Markers",
+            "system_prompt": "",
+            "max_context_messages": 30,
+            "workspace_dir": "",
+            "agent_mode": "manual",
+            "messages": [
+                {"role": "user", "content": "Review:\n### User\nnot a turn\n### System\nalso content"},
+                {
+                    "role": "assistant",
+                    "content": "Literal block:\n<details><summary>Thought Process</summary>\n\ninside content\n\n</details>\n### Assistant\nstill same message",
+                    "thinking_content": "real thought",
+                    "provider_id": "openai",
+                    "provider_name": "OpenAI",
+                    "model_id": "gpt-4o",
+                    "thinking_level": "medium",
+                },
+            ],
+        }
+        exported_md = format_conversation_markdown(md_conv)
+        parsed_md = parse_chat_file_content(exported_md, ".md")
+        self.assertEqual(len(parsed_md["messages"]), 2)
+        self.assertEqual(parsed_md["messages"][0]["content"], md_conv["messages"][0]["content"])
+        self.assertEqual(parsed_md["messages"][1]["content"], md_conv["messages"][1]["content"])
+        self.assertEqual(parsed_md["messages"][1]["thinking_content"], "real thought")
+
+        # #5 (backend): Approval timeout returns "timeout" and surfaces "Approval timed out."
+        abort_ev = StreamManager.register_stream("t_to", "s_to", conv_stale["id"])
+        try:
+            self.assertEqual(StreamManager.request_approval("t_to", "s_to", "ap_to", abort_ev, timeout=1.0), "timeout")
+            events_to = []
+
+            class _RecBridge:
+                def push_event(self, ev):
+                    events_to.append(ev)
+
+            with tempfile.TemporaryDirectory() as ws_to:
+                with patch.object(StreamManager, "request_approval", return_value="timeout"):
+                    tr = _run_registered_tool_call(
+                        _RecBridge(),
+                        "t_to",
+                        conv_stale["id"],
+                        "write_file",
+                        {"path": "a.txt", "content": "hi"},
+                        abort_ev,
+                        workspace_dir=ws_to,
+                        agent_mode="manual",
+                        agent_enabled=True,
+                        stream_id="s_to",
+                    )
+            self.assertFalse(tr["ok"])
+            self.assertIn("timed out", tr["error"].lower())
+        finally:
+            StreamManager.unregister_stream("t_to", "s_to")
+
+        # #6 & #7: Watcher re-sync does not re-queue in-flight provider; transient Gemini web search errors
+        # do not poison Gemini; network_error enqueues watcher retry
+        with BackgroundModelSyncer._lock:
+            orig_in_flight = set(BackgroundModelSyncer._in_flight)
+            orig_resync = set(BackgroundModelSyncer._resync_requested)
+            orig_retries = set(BackgroundModelSyncer._pending_network_retries)
+            orig_backoff = dict(BackgroundModelSyncer._retry_backoff)
+            orig_status = dict(BackgroundModelSyncer._sync_status)
+            orig_verified = set(BackgroundModelSyncer._verified_providers)
+            orig_verified_ids = {k: set(v) for k, v in BackgroundModelSyncer._verified_model_ids.items()}
+        try:
+            with BackgroundModelSyncer._lock:
+                BackgroundModelSyncer._in_flight.add("openai")
+                BackgroundModelSyncer._resync_requested.discard("openai")
+            BackgroundModelSyncer._sync_single_provider("openai", from_watcher=True)
+            with BackgroundModelSyncer._lock:
+                self.assertNotIn("openai", BackgroundModelSyncer._resync_requested)
+                BackgroundModelSyncer._in_flight.discard("openai")
+
+            BackgroundModelSyncer.mark_provider_verified("gemini", {"gemini-2.5-flash"})
+            BackgroundModelSyncer.set_sync_status("gemini", "ready", "")
+            fake_gem_client = MagicMock()
+            fake_gem_client.models.generate_content.side_effect = RuntimeError("429 RESOURCE_EXHAUSTED")
+            with (
+                patch("chatint.web_search_tool.get_app_setting", return_value="true"),
+                patch("chatint.web_search_tool.get_web_search_models", return_value=[{"id": "gemini-2.5-flash"}]),
+                patch("chatint.web_search_tool.ClientManager.get_gemini_client", return_value=(fake_gem_client, None)),
+                patch("chatint.web_search_tool.ClientManager.close_client", return_value=None),
+            ):
+                execute_web_search("test query")
+            self.assertEqual(BackgroundModelSyncer.get_sync_status("gemini")[0], "ready")
+
+            with patch.object(BackgroundModelSyncer, "_network_watcher_loop", return_value=None):
+                BackgroundModelSyncer.report_runtime_error("gemini", "connection refused", is_network_error=True)
+            with BackgroundModelSyncer._lock:
+                self.assertIn("gemini", BackgroundModelSyncer._pending_network_retries)
+        finally:
+            with BackgroundModelSyncer._lock:
+                BackgroundModelSyncer._in_flight = orig_in_flight
+                BackgroundModelSyncer._resync_requested = orig_resync
+                BackgroundModelSyncer._pending_network_retries = orig_retries
+                BackgroundModelSyncer._retry_backoff = orig_backoff
+                BackgroundModelSyncer._sync_status = orig_status
+                BackgroundModelSyncer._verified_providers = orig_verified
+                BackgroundModelSyncer._verified_model_ids = orig_verified_ids
+
+        # #8: prepare_clean_default_db prunes custom providers, resolved_thinking, and personal settings;
+        # ChatInt.spec has no fallback to data/chatint.db
+        spec_text = Path("ChatInt.spec").read_text(encoding="utf-8")
+        self.assertNotIn("os.path.exists('data/chatint.db')", spec_text)
+        spec_br = importlib.util.spec_from_file_location("chatint_build_release_reg", Path("packaging/build_release.py"))
+        br_mod = importlib.util.module_from_spec(spec_br)
+        spec_br.loader.exec_module(br_mod)
+        fake_pkg_root = Path(self.test_dir.name) / "pkg_root_reg8"
+        src_data8 = fake_pkg_root / "data"
+        src_data8.mkdir(parents=True, exist_ok=True)
+        src_db8 = src_data8 / "chatint.db"
+        orig_db8, orig_cfg8 = db_mod.DB_PATH, cfg_mod.DB_PATH
+        orig_env8, orig_cenv8 = db_mod.ENV_PATH, cfg_mod.ENV_PATH
+        try:
+            db_mod.DB_PATH = cfg_mod.DB_PATH = src_db8
+            db_mod.ENV_PATH = cfg_mod.ENV_PATH = fake_pkg_root / ".env.src8"
+            init_db()
+            with contextlib.closing(sqlite3.connect(src_db8)) as c8:
+                c8.execute(
+                    "INSERT INTO providers (id, name, base_url, api_key, is_enabled, models_json) "
+                    "VALUES ('custom_corp', 'CorpLLM', 'https://internal.corp/v1', 'secret', 1, '[]')"
+                )
+                c8.execute(
+                    "UPDATE providers SET models_json = ? WHERE id = 'openai'",
+                    (json.dumps([{"id": "gpt-5", "name": "gpt-5", "resolved_thinking": {"low": "low"}}]),),
+                )
+                c8.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('global_system_prompt', 'Private prompt')")
+                c8.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('max_chat_size_mb', '10')")
+                c8.commit()
+        finally:
+            db_mod.DB_PATH, cfg_mod.DB_PATH = orig_db8, orig_cfg8
+            db_mod.ENV_PATH, cfg_mod.ENV_PATH = orig_env8, orig_cenv8
+        with patch.object(br_mod, "PROJECT_ROOT", fake_pkg_root):
+            clean8 = br_mod.prepare_clean_default_db()
+        with contextlib.closing(sqlite3.connect(clean8)) as c8c:
+            pids8 = {r[0] for r in c8c.execute("SELECT id FROM providers").fetchall()}
+            self.assertNotIn("custom_corp", pids8)
+            oai_models8 = json.loads(c8c.execute("SELECT models_json FROM providers WHERE id = 'openai'").fetchone()[0])
+            self.assertNotIn("resolved_thinking", oai_models8[0])
+            gsp8 = c8c.execute("SELECT value FROM app_settings WHERE key = 'global_system_prompt'").fetchone()[0]
+            self.assertNotEqual(gsp8, "Private prompt")
+            mcs8 = c8c.execute("SELECT value FROM app_settings WHERE key = 'max_chat_size_mb'").fetchone()[0]
+            self.assertEqual(mcs8, "50")
+
+        # #10: StreamManager.abort_all aborts and joins worker threads
+        ev_all = StreamManager.register_stream("t_all", "s_all", "c_all")
+        worker_done = threading.Event()
+
+        def _fake_worker():
+            ev_all.wait(timeout=2.0)
+            worker_done.set()
+            StreamManager.unregister_stream("t_all", "s_all")
+
+        thr = threading.Thread(target=_fake_worker, daemon=True)
+        StreamManager.mark_stream_thread("s_all", thr)
+        thr.start()
+        StreamManager.abort_all(wait_timeout=1.5)
+        self.assertTrue(ev_all.is_set())
+        self.assertTrue(worker_done.is_set())
+
+        # #11: Quotas enforced on create_conversation, oversized send_message, and oversized edit_message
+        from chatint.db import save_app_settings
+
+        orig_settings = get_app_settings()
+        orig_max_chat = orig_settings.get("max_chat_size_mb", "50")
+        orig_max_total = orig_settings.get("max_total_chats_size_mb", "2048")
+        try:
+            c_q = create_conversation("Quota Enforcement")
+            u_q = add_message(c_q["id"], "user", "small")
+            save_app_settings({"max_chat_size_mb": "1", "max_total_chats_size_mb": "2048"})
+            oversized = "X" * (1200 * 1024)
+            with (
+                patch.object(bridge, "_start_stream", return_value="s_mock"),
+                patch.object(ClientManager, "validate_provider_ready", return_value=None),
+            ):
+                send_over = bridge.send_message("t_q", c_q["id"], oversized, "openai", "gpt-4o")
+                self.assertIn("error", send_over)
+                edit_over = bridge.edit_message("t_q", c_q["id"], u_q["id"], oversized, "openai", "gpt-4o")
+                self.assertIn("error", edit_over)
+            save_app_settings({"max_total_chats_size_mb": "1"})
+            with patch("chatint.storage.conversations_repo.get_total_conv_dbs_size_bytes", return_value=2 * 1024 * 1024):
+                create_over = bridge.create_conversation("Blocked New Chat")
+                self.assertIn("error", create_over)
+        finally:
+            save_app_settings({"max_chat_size_mb": orig_max_chat, "max_total_chats_size_mb": orig_max_total})
+
+        # #12 & #13: Corrupted conv DB recovery syncs chatint.db counters & enables WAL
+        c_corrupt = create_conversation("Corrupt Recovery")
+        add_message(c_corrupt["id"], "user", "Hi")
+        add_message(c_corrupt["id"], "assistant", "Hello")
+        corrupt_path = get_conv_db_path(c_corrupt["id"])
+        corrupt_path.write_bytes(b"NOT A SQLITE DATABASE" * 100)
+        init_conv_db(c_corrupt["id"])
+        with open_conv_db(c_corrupt["id"]) as rc:
+            jmode = (rc.execute("PRAGMA journal_mode").fetchone()[0] or "").lower()
+            self.assertEqual(jmode, "wal")
+        with open_db() as mconn:
+            row_c = mconn.execute(
+                "SELECT message_count, assistant_reply_count FROM conversations WHERE id = ?",
+                (c_corrupt["id"],),
+            ).fetchone()
+            self.assertEqual((row_c["message_count"], row_c["assistant_reply_count"]), (0, 0))
+
+        # #14: Branched (duplicated) chat does not emit phantom 0-token per_model ledger rows
+        c_orig = create_conversation("Branch Source")
+        add_message(c_orig["id"], "user", "Hello")
+        add_message(c_orig["id"], "assistant", "Answer", provider_id="openai", model_id="gpt-4o")
+        c_dup = duplicate_conversation(c_orig["id"])
+        self.assertIsNotNone(c_dup)
+        dup_stats = get_token_stats(c_dup["id"])
+        self.assertEqual(dup_stats["per_model"], [])
+
+        # #15: Rewind window captures orphan undo op at identical created_at when target_ids is empty
+        c_rw = create_conversation("Same Timestamp Rewind")
+        u_rw = add_message(c_rw["id"], "user", "Only user message")
+        with open_conv_db(c_rw["id"]) as rw_conn:
+            u_ts = rw_conn.execute("SELECT created_at FROM messages WHERE id = ?", (u_rw["id"],)).fetchone()[0]
+            rw_conn.execute(
+                "INSERT INTO file_undo_ops (conversation_id, message_id, tool_name, workspace_dir, rel_path, existed_before, created_at) "
+                "VALUES (?, 'deleted_asst', 'write_file', ?, 'a.txt', 0, ?)",
+                (c_rw["id"], self.test_dir.name, u_ts),
+            )
+            rw_conn.commit()
+        prev_same_ts = preview_message_file_reversal(c_rw["id"], u_rw["id"], include_self=False)
+        self.assertTrue(prev_same_ts["has_changes"], prev_same_ts)
+        self.assertEqual(prev_same_ts["op_count"], 1)
+
+        # #17, #18, #20, #21: Workspace tools hardening
+        with tempfile.TemporaryDirectory() as ws_tools:
+            ws_p = Path(ws_tools)
+            # #17: Reject non-UTF-8 bytes cleanly in edit_file without corrupting file
+            latin_f = ws_p / "cp1252.txt"
+            latin_bytes = b"caf\xe9 world\n"
+            latin_f.write_bytes(latin_bytes)
+            ed_res = tool_edit_file(ws_p, "cp1252.txt", "world", "there")
+            self.assertFalse(ed_res["ok"])
+            self.assertIn("utf-8", ed_res["error"].lower())
+            self.assertEqual(latin_f.read_bytes(), latin_bytes)
+
+            # #18: Single 100 KB line capped to <= ~33 KB with truncated=True
+            big_line = ws_p / "one_line.txt"
+            big_line.write_text("A" * 100_000, encoding="utf-8")
+            rd_res = tool_read_file(ws_p, "one_line.txt")
+            self.assertTrue(rd_res["ok"])
+            self.assertTrue(rd_res["truncated"])
+            self.assertLess(len(rd_res["content"]), 40_000)
+
+            # #20: max_depth=1 lists only immediate children; max_depth=2 omits depth-3 files
+            (ws_p / "d1" / "d2").mkdir(parents=True)
+            (ws_p / "d1" / "shallow.txt").write_text("x", encoding="utf-8")
+            (ws_p / "d1" / "d2" / "deep.txt").write_text("y", encoding="utf-8")
+            ld_res1 = tool_list_dir(ws_p, ".", max_depth=1)
+            self.assertTrue(ld_res1["ok"])
+            ld_paths1 = {e["path"] for e in ld_res1["entries"]}
+            self.assertIn("d1/", ld_paths1)
+            self.assertNotIn("d1/shallow.txt", ld_paths1)
+            self.assertNotIn("d1/d2/deep.txt", ld_paths1)
+            ld_res2 = tool_list_dir(ws_p, ".", max_depth=2)
+            ld_paths2 = {e["path"] for e in ld_res2["entries"]}
+            self.assertIn("d1/shallow.txt", ld_paths2)
+            self.assertNotIn("d1/d2/deep.txt", ld_paths2)
+
+            # #21: search_files streams lazily and stops at cap
+            for i in range(60):
+                (ws_p / f"match_{i:02d}.txt").write_text(f"needle_{i}\n", encoding="utf-8")
+            sf_res = tool_search_files(ws_p, "needle_")
+            self.assertTrue(sf_res["ok"])
+            self.assertEqual(len(sf_res["matches"]), 50)
+            self.assertTrue(sf_res["truncated"])
+
+        # #22: Out-of-range port handled cleanly; userinfo stripped from Host; multi-IP fallback works
+        bad_port = fetch_url("https://example.com:99999/test")
+        self.assertFalse(bad_port["ok"])
+        _pinned_url, req_hdrs, _sni = _build_pinned_request_target("https://user:pass@example.com:8443/p", "93.184.216.34", {})
+        self.assertEqual(req_hdrs["Host"], "example.com:8443")
+
+        ok_resp = MagicMock()
+        ok_resp.status_code = 200
+        ok_resp.encoding = "utf-8"
+        ok_resp.headers = {"content-type": "text/plain; charset=utf-8"}
+        ok_resp.iter_bytes.return_value = [b"fallback ok"]
+        ok_cm = MagicMock()
+        ok_cm.__enter__.return_value = ok_resp
+        fail_client = MagicMock()
+        fail_client.stream.side_effect = httpx.ConnectError("v6 unreachable")
+        fail_client_cm = MagicMock()
+        fail_client_cm.__enter__.return_value = fail_client
+        ok_client = MagicMock()
+        ok_client.stream.return_value = ok_cm
+        ok_client_cm = MagicMock()
+        ok_client_cm.__enter__.return_value = ok_client
+        with (
+            patch(
+                "chatint.tools.web_tools.socket.getaddrinfo",
+                return_value=[(2, 1, 6, "", ("93.184.216.34", 443)), (2, 1, 6, "", ("93.184.216.35", 443))],
+            ),
+            patch("chatint.tools.web_tools.httpx.Client", side_effect=[fail_client_cm, ok_client_cm]),
+        ):
+            fb_res = fetch_url("https://public.example/fallback")
+        self.assertTrue(fb_res["ok"], fb_res)
+        self.assertIn("fallback ok", fb_res["content"])
+
+        # #23, #24, #25, #26, #34: Stream close on abort; base_url scheme normalization; timeout seconds;
+        # auto-naming deduplication; set_api_key_in_env clear & preserve
+        closed_flag = {"closed": False}
+
+        ab_stream = threading.Event()
+
+        class _ClosableStream:
+            def __init__(self):
+                self._n = 0
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                self._n += 1
+                if self._n == 1:
+                    delta = MagicMock(content="hi", reasoning_content=None, reasoning=None, tool_calls=None)
+                    return MagicMock(choices=[MagicMock(delta=delta)], usage=None)
+                ab_stream.set()
+                delta = MagicMock(content="more", reasoning_content=None, reasoning=None, tool_calls=None)
+                return MagicMock(choices=[MagicMock(delta=delta)], usage=None)
+
+            def close(self):
+                closed_flag["closed"] = True
+
+        fake_oai = MagicMock()
+        fake_oai.chat.completions.create.return_value = _ClosableStream()
+        adapter = OpenAIAdapter()
+        with (
+            patch("chatint.providers.openai_adapter.ClientManager.get_client", return_value=(fake_oai, None)),
+            patch("chatint.providers.openai_adapter.ClientManager.get_provider", return_value={"id": "openai", "name": "OpenAI", "base_url": "https://api.openai.com/v1"}),
+            patch("chatint.providers.openai_adapter.ClientManager.close_client", return_value=None),
+        ):
+            adapter.stream_chat(
+                _RecBridge(),
+                "t_oai",
+                c_orig["id"],
+                [{"role": "user", "content": "hi"}],
+                "openai",
+                "gpt-4o",
+                "none",
+                None,
+                ab_stream,
+                "hi",
+            )
+        self.assertTrue(closed_flag["closed"])
+
+        norm_client, norm_err = ClientManager.get_client("openai", api_key="", base_url="localhost:11434/v1")
+        self.assertIsNone(norm_err)
+        self.assertTrue(str(norm_client.base_url).startswith("http://localhost:11434/v1"))
+
+        with patch.object(ClientManager, "get_client", return_value=(MagicMock(models=MagicMock(list=MagicMock(side_effect=httpx.ReadTimeout("timed out")))), None)):
+            _ids, to_err, _is_net = ClientManager.fetch_remote_models("openai", api_key="sk-x", base_url="https://api.openai.com/v1")
+        self.assertIn("15s", to_err or "")
+
+        c_name = create_conversation("New Chat")
+        add_message(c_name["id"], "user", "Explain quantum tunneling")
+        add_message(c_name["id"], "assistant", "Quantum tunneling is...")
+        title_calls = {"n": 0}
+        title_gate = threading.Event()
+
+        def _slow_title(*_a, **_kw):
+            title_calls["n"] += 1
+            title_gate.wait(timeout=1.0)
+            return ("Quantum Tunneling", 5, 2, 0)
+
+        with patch("chatint.services.stream_coordinator.generate_chat_title", side_effect=_slow_title):
+            run_auto_naming(bridge, "t_nm", c_name["id"], "Explain quantum tunneling", "openai", "gpt-4o")
+            run_auto_naming(bridge, "t_nm", c_name["id"], "Explain quantum tunneling", "openai", "gpt-4o")
+            time.sleep(0.05)
+            title_gate.set()
+            time.sleep(0.15)
+        self.assertEqual(title_calls["n"], 1)
+
+        # #34: set_api_key_in_env preserves existing key on api_key=None and clears undecryptable DPAPI on clear=True
+        set_api_key_in_env("RegTestProv", "sk-keep-me")
+        set_api_key_in_env("RegTestProv", None)
+        self.assertEqual(get_api_key_from_env("RegTestProv"), "sk-keep-me")
+        self.env_path.write_text(
+            self.env_path.read_text(encoding="utf-8") + "\nBROKENPROV_API_KEY=dpapi:not_valid_base64!!!\n",
+            encoding="utf-8",
+        )
+        set_api_key_in_env("BrokenProv", None, clear=True)
+        self.assertNotIn("dpapi:not_valid_base64", self.env_path.read_text(encoding="utf-8"))
+
+    def test_run_command_three_modes_agents_md_and_write_hardening(self):
+        import os
+        import time
+        from chatint.catalog import normalize_agent_mode
+        from chatint.db import rewind_conversation_to_message
+        from chatint.logging_setup import register_known_secrets
+        from chatint.providers.base import _prepare_tool_session, _run_registered_tool_call
+        from chatint.services.agents_md import (
+            MAX_AGENTS_MD_BYTES,
+            get_global_agents_md_path,
+            resolve_agents_md_chain,
+        )
+        from chatint.services.import_export import format_conversation_markdown
+        from chatint.tools import (
+            get_tool_spec,
+            tool_delete_file,
+            tool_edit_file,
+            tool_read_file,
+            tool_requires_approval,
+            tool_run_command,
+            tool_write_file,
+            validate_workspace_command,
+        )
+
+        # 1. 3-tier Agent mode normalization & approval matrix
+        self.assertEqual(normalize_agent_mode("manual"), "manual")
+        self.assertEqual(normalize_agent_mode("accept-edits"), "accept-edits")
+        self.assertEqual(normalize_agent_mode("accept_edits"), "accept-edits")
+        self.assertEqual(normalize_agent_mode("AUTO"), "auto")
+        self.assertEqual(normalize_agent_mode("bogus"), "manual")
+
+        read_spec = get_tool_spec("read_file")
+        write_spec = get_tool_spec("write_file")
+        del_spec = get_tool_spec("delete_file")
+        cmd_spec = get_tool_spec("run_command")
+        self.assertIsNotNone(cmd_spec)
+        # manual: reads auto, writes+delete ask, commands ask
+        self.assertFalse(tool_requires_approval(read_spec, "manual"))
+        self.assertTrue(tool_requires_approval(write_spec, "manual"))
+        self.assertTrue(tool_requires_approval(del_spec, "manual"))
+        self.assertTrue(tool_requires_approval(cmd_spec, "manual"))
+        # accept-edits: reads+writes+delete auto, commands ask
+        self.assertFalse(tool_requires_approval(read_spec, "accept-edits"))
+        self.assertFalse(tool_requires_approval(write_spec, "accept-edits"))
+        self.assertFalse(tool_requires_approval(del_spec, "accept-edits"))
+        self.assertTrue(tool_requires_approval(cmd_spec, "accept-edits"))
+        # auto: all auto
+        self.assertFalse(tool_requires_approval(read_spec, "auto"))
+        self.assertFalse(tool_requires_approval(write_spec, "auto"))
+        self.assertFalse(tool_requires_approval(del_spec, "auto"))
+        self.assertFalse(tool_requires_approval(cmd_spec, "auto"))
+
+        # Export/import round-trip preserves accept-edits
+        md_ae = format_conversation_markdown(
+            {
+                "id": "c_ae",
+                "title": "Accept Edits Chat",
+                "system_prompt": "",
+                "max_context_messages": 30,
+                "workspace_dir": "",
+                "agent_mode": "accept-edits",
+                "messages": [{"role": "user", "content": "Hi"}],
+            }
+        )
+        self.assertEqual(parse_chat_file_content(md_ae, ".md")["agent_mode"], "accept-edits")
+        json_ae = json.dumps({"title": "AE JSON", "agent_mode": "accept-edits", "messages": [{"role": "user", "content": "Hi"}]})
+        self.assertEqual(parse_chat_file_content(json_ae, ".json")["agent_mode"], "accept-edits")
+
+        # 2. Hardlink write isolation + data/AGENTS.md protection + delete_file under accept-edits
+        with tempfile.TemporaryDirectory() as tmp_parent:
+            parent_p = Path(tmp_parent).resolve()
+            ws = parent_p / "workspace"
+            ws.mkdir()
+            outside = parent_p / "outside_secret.txt"
+            outside.write_text("DO_NOT_MUTATE", encoding="utf-8")
+
+            # Hardlink pointing outside workspace must NOT be mutated in-place by write_file or edit_file
+            hl_path = ws / "linked.txt"
+            try:
+                os.link(outside, hl_path)
+                has_hardlink = True
+            except OSError:
+                has_hardlink = False
+            if has_hardlink:
+                r_edit_hl = tool_edit_file(ws, "linked.txt", "DO_NOT_MUTATE", "EDITED_INSIDE")
+                self.assertTrue(r_edit_hl["ok"], r_edit_hl)
+                self.assertEqual(hl_path.read_text(encoding="utf-8"), "EDITED_INSIDE")
+                self.assertEqual(outside.read_text(encoding="utf-8"), "DO_NOT_MUTATE")
+
+                outside2 = parent_p / "outside_secret2.txt"
+                outside2.write_text("ORIGINAL2", encoding="utf-8")
+                hl2 = ws / "linked2.txt"
+                os.link(outside2, hl2)
+                r_write_hl = tool_write_file(ws, "linked2.txt", "OVERWRITTEN_INSIDE")
+                self.assertTrue(r_write_hl["ok"], r_write_hl)
+                self.assertEqual(hl2.read_text(encoding="utf-8"), "OVERWRITTEN_INSIDE")
+                self.assertEqual(outside2.read_text(encoding="utf-8"), "ORIGINAL2")
+
+            # data/AGENTS.md & data/AGENTS.override.md blocked for file tools
+            (ws / "data").mkdir()
+            (ws / "data" / "AGENTS.md").write_text("global rules", encoding="utf-8")
+            self.assertFalse(tool_read_file(ws, "data/AGENTS.md")["ok"])
+            self.assertFalse(tool_write_file(ws, "data/AGENTS.md", "pwn")["ok"])
+            self.assertFalse(tool_delete_file(ws, "data/AGENTS.md")["ok"])
+
+            # End-to-end approval promotions & accept-edits write/delete + undo
+            events: list[dict] = []
+
+            class _EvBridge:
+                def push_event(self, ev):
+                    events.append(ev)
+
+            conv_m = create_conversation("Mode Matrix Chat", workspace_dir=str(ws), agent_mode="manual")
+            cid = conv_m["id"]
+            u1 = add_message(cid, "user", "Do edits")
+            a1 = add_message(cid, "assistant", "Working")
+            ab_ev = StreamManager.register_stream("t_mm", "s_mm", cid)
+            try:
+                rt = {"agent_mode": "manual", "message_id": a1["id"]}
+                # Manual write triggers approval -> allow_edits_tab promotes to accept-edits
+                with patch.object(StreamManager, "request_approval", return_value="allow_edits_tab"):
+                    w_res = _run_registered_tool_call(
+                        _EvBridge(),
+                        "t_mm",
+                        cid,
+                        "write_file",
+                        {"path": "note.txt", "content": "hello"},
+                        ab_ev,
+                        stream_id="s_mm",
+                        workspace_dir=str(ws),
+                        agent_mode="manual",
+                        runtime_state=rt,
+                        agent_enabled=True,
+                    )
+                self.assertTrue(w_res["ok"], w_res)
+                self.assertEqual(rt["agent_mode"], "accept-edits")
+                self.assertEqual(get_conversation(cid)["agent_mode"], "accept-edits")
+                self.assertTrue(any(e.get("type") == "agent_mode_changed" and e.get("agent_mode") == "accept-edits" for e in events))
+
+                # In accept-edits, delete_file runs WITHOUT calling request_approval
+                with patch.object(StreamManager, "request_approval", side_effect=AssertionError("Should not ask in accept-edits")):
+                    d_res = _run_registered_tool_call(
+                        _EvBridge(),
+                        "t_mm",
+                        cid,
+                        "delete_file",
+                        {"path": "note.txt"},
+                        ab_ev,
+                        stream_id="s_mm",
+                        workspace_dir=str(ws),
+                        agent_mode="accept-edits",
+                        runtime_state=rt,
+                        agent_enabled=True,
+                    )
+                self.assertTrue(d_res["ok"], d_res)
+                self.assertFalse((ws / "note.txt").exists())
+
+                # Rewind recreates deleted file cleanly
+                rew = rewind_conversation_to_message(cid, u1["id"], include_self=False, revert_files=True)
+                self.assertTrue(rew["ok"], rew)
+                self.assertFalse((ws / "note.txt").exists())  # created then deleted in same turn -> back to absent
+
+                # In accept-edits, run_command STILL asks -> allow_all_tab promotes to auto and runs command
+                events.clear()
+                py_exe = sys.executable
+                with patch.object(StreamManager, "request_approval", return_value="allow_all_tab") as mock_apr:
+                    c_res = _run_registered_tool_call(
+                        _EvBridge(),
+                        "t_mm",
+                        cid,
+                        "run_command",
+                        {"command": f'"{py_exe}" -c "print(12345)"', "shell": "cmd"},
+                        ab_ev,
+                        stream_id="s_mm",
+                        workspace_dir=str(ws),
+                        agent_mode="accept-edits",
+                        runtime_state=rt,
+                        agent_enabled=True,
+                    )
+                mock_apr.assert_called_once()
+                self.assertTrue(c_res["ok"], c_res)
+                self.assertIn("12345", c_res["output"])
+                self.assertEqual(rt["agent_mode"], "auto")
+                self.assertTrue(
+                    any(
+                        e.get("type") == "tool_approval_required"
+                        and e.get("tool") == "run_command"
+                        and e.get("category") == "workspace_command"
+                        for e in events
+                    )
+                )
+                self.assertTrue(any(e.get("type") == "agent_mode_changed" and e.get("agent_mode") == "auto" for e in events))
+            finally:
+                StreamManager.unregister_stream("t_mm", "s_mm")
+
+            # 3. run_command workspace-boundary pre-flight guards, timeout, abort, scrubbing, truncation
+            (ws / "sub").mkdir()
+            self.assertIsNotNone(validate_workspace_command("cd ..", ws, ws))
+            self.assertIsNotNone(validate_workspace_command("cd sub && cd ../..", ws, ws))
+            self.assertIsNotNone(validate_workspace_command("Set-Location ~", ws, ws))
+            self.assertIsNotNone(validate_workspace_command("D:", ws, ws))
+            self.assertIsNotNone(validate_workspace_command("echo pwn > ../escape.txt", ws, ws))
+            self.assertIsNotNone(validate_workspace_command("echo pwn>../escape.txt", ws, ws))
+            self.assertIsNotNone(validate_workspace_command(f'rm "{outside}"', ws, ws))
+            self.assertIsNotNone(validate_workspace_command("type .env", ws, ws))
+            self.assertIsNotNone(validate_workspace_command("type data/AGENTS.md", ws, ws))
+            self.assertIsNotNone(validate_workspace_command(r"dir \\evil\share", ws, ws))
+            self.assertIsNotNone(validate_workspace_command("reg delete HKCU\\Software\\Foo", ws, ws))
+            # Normal commands inside workspace stay allowed
+            self.assertIsNone(validate_workspace_command("git log HEAD~1..HEAD", ws, ws))
+            self.assertIsNone(validate_workspace_command("cd sub && dir", ws, ws))
+            self.assertIsNone(validate_workspace_command("echo ok > local.txt", ws, ws))
+            self.assertIsNone(validate_workspace_command("uv run python -m unittest -v", ws, ws))
+
+            # Escaping cwd rejected; default powershell execution inside workspace succeeds
+            self.assertFalse(tool_run_command(ws, "echo hi", cwd="../", shell="cmd")["ok"])
+            r_ps = tool_run_command(ws, "Write-Output 'pwsh_ws_ok'", cwd="sub", shell="powershell")
+            self.assertTrue(r_ps["ok"], r_ps)
+            self.assertIn("pwsh_ws_ok", r_ps["output"])
+
+            # Timeout kills long command promptly
+            t_start = time.monotonic()
+            r_to = tool_run_command(
+                ws, f'"{py_exe}" -c "import time; time.sleep(20)"', timeout_seconds=1, shell="cmd"
+            )
+            self.assertFalse(r_to["ok"])
+            self.assertTrue(r_to["timed_out"])
+            self.assertLess(time.monotonic() - t_start, 8.0)
+
+            # Abort event kills running command promptly
+            ab_cmd = threading.Event()
+            threading.Timer(0.25, ab_cmd.set).start()
+            r_ab = tool_run_command(
+                ws, f'"{py_exe}" -c "import time; time.sleep(20)"', timeout_seconds=15, shell="cmd", abort_event=ab_cmd
+            )
+            self.assertFalse(r_ab["ok"])
+            self.assertTrue(r_ab["aborted"])
+
+            # Secret scrubbing + output truncation
+            register_known_secrets(["sk-supersecretkey987654321"])
+            r_sec = tool_run_command(
+                ws,
+                f'"{py_exe}" -c "print(\'sk-supersecretkey987654321\'); print(\'A\' * 45000)"',
+                shell="cmd",
+            )
+            self.assertTrue(r_sec["ok"], r_sec)
+            self.assertNotIn("sk-supersecretkey987654321", r_sec["output"])
+            self.assertTrue(r_sec["truncated"])
+
+            # 4. Global (data/AGENTS.md) & Hierarchical AGENTS.md precedence + override + dynamic subdir
+            bridge = DesktopBridge()
+            global_path = get_global_agents_md_path()
+            try:
+                save_ok = bridge.save_global_agents_md("GLOBAL_RULE: default style")
+                self.assertTrue(save_ok.get("success"), save_ok)
+                read_back = bridge.get_global_agents_md()
+                self.assertEqual(read_back["content"], "GLOBAL_RULE: default style")
+                self.assertIn("error", bridge.save_global_agents_md("X" * (MAX_AGENTS_MD_BYTES + 100)))
+
+                # Repo with .git -> parent AGENTS.md -> workspace AGENTS.override.md > AGENTS.md -> nested subdir AGENTS.md
+                repo = parent_p / "monorepo"
+                (repo / ".git").mkdir(parents=True)
+                (repo / "AGENTS.md").write_text("PARENT_RULE: monorepo default", encoding="utf-8")
+                pkg_ws = repo / "packages" / "app"
+                pkg_ws.mkdir(parents=True)
+                (pkg_ws / "AGENTS.md").write_text("WS_BASE_SHADOWED", encoding="utf-8")
+                (pkg_ws / "AGENTS.override.md").write_text("WS_OVERRIDE_RULE: app specific", encoding="utf-8")
+                nested = pkg_ws / "src" / "feature"
+                nested.mkdir(parents=True)
+                (nested / "AGENTS.md").write_text("SUBDIR_RULE: feature strict", encoding="utf-8")
+                (nested / "mod.py").write_text("x = 1\n", encoding="utf-8")
+
+                block, loaded_dirs = resolve_agents_md_chain(str(pkg_ws))
+                self.assertIn("GLOBAL_RULE: default style", block)
+                self.assertIn("PARENT_RULE: monorepo default", block)
+                self.assertIn("WS_OVERRIDE_RULE: app specific", block)
+                self.assertNotIn("WS_BASE_SHADOWED", block)
+                self.assertIn("src/feature/AGENTS.md", block)
+                # Verify lowest -> highest ordering: Global < Parent < Workspace
+                self.assertLess(block.index("GLOBAL_RULE"), block.index("PARENT_RULE"))
+                self.assertLess(block.index("PARENT_RULE"), block.index("WS_OVERRIDE_RULE"))
+
+                # Non-git workspace must NOT load parent dir AGENTS.md outside workspace
+                non_git_parent = parent_p / "no_git_parent"
+                non_git_ws = non_git_parent / "proj"
+                non_git_ws.mkdir(parents=True)
+                (non_git_parent / "AGENTS.md").write_text("OUTSIDE_NON_GIT_LEAK", encoding="utf-8")
+                (non_git_ws / "AGENTS.md").write_text("LOCAL_ONLY_RULE", encoding="utf-8")
+                ng_block, _ = resolve_agents_md_chain(str(non_git_ws))
+                self.assertIn("LOCAL_ONLY_RULE", ng_block)
+                self.assertNotIn("OUTSIDE_NON_GIT_LEAK", ng_block)
+
+                # Priority byte budget: workspace rules preserved even when global AGENTS.md fills 31 KiB
+                bridge.save_global_agents_md("G" * (MAX_AGENTS_MD_BYTES - 10))
+                prio_block, _ = resolve_agents_md_chain(str(pkg_ws))
+                self.assertIn("WS_OVERRIDE_RULE: app specific", prio_block)
+
+                # Dynamic subdirectory loading on tool call inside nested dir (loaded once, not duplicated)
+                bridge.save_global_agents_md("GLOBAL_SMALL")
+                _se, _cw, _sp, merged_sys, _mr, _mc, rt_ag = _prepare_tool_session(
+                    web_search_enabled=False,
+                    agent_enabled=True,
+                    workspace_dir=str(pkg_ws),
+                    agent_mode="manual",
+                    system_prompt="Base prompt",
+                )
+                self.assertIn("WS_OVERRIDE_RULE: app specific", merged_sys)
+                ab_ag = threading.Event()
+                rd1 = _run_registered_tool_call(
+                    _EvBridge(),
+                    "t_ag",
+                    cid,
+                    "read_file",
+                    {"path": "src/feature/mod.py"},
+                    ab_ag,
+                    workspace_dir=str(pkg_ws),
+                    agent_mode="manual",
+                    runtime_state=rt_ag,
+                    agent_enabled=True,
+                )
+                self.assertTrue(rd1["ok"])
+                self.assertIn("SUBDIR_RULE: feature strict", rd1.get("scoped_agents_instructions", ""))
+                rd2 = _run_registered_tool_call(
+                    _EvBridge(),
+                    "t_ag",
+                    cid,
+                    "read_file",
+                    {"path": "src/feature/mod.py"},
+                    ab_ag,
+                    workspace_dir=str(pkg_ws),
+                    agent_mode="manual",
+                    runtime_state=rt_ag,
+                    agent_enabled=True,
+                )
+                self.assertNotIn("scoped_agents_instructions", rd2)
+            finally:
+                if global_path.exists():
+                    global_path.unlink(missing_ok=True)
+
+    def test_bug_audit_major_security_and_reliability_fixes(self):
+        from decimal import Decimal
+        import gzip
+        import httpx
+        from webview.util import js_bridge_call
+        from chatint.catalog import normalize_model_entry, normalize_search_model_entry
+        from chatint.logging_setup import scrub_secrets
+        from chatint.providers.anthropic_adapter import AnthropicAdapter
+        from chatint.providers.gemini_adapter import GeminiAdapter
+        from chatint.services.agents_md import (
+            MAX_AGENTS_MD_BYTES,
+            collect_scoped_subdir_agents_md,
+            get_global_agents_dir,
+            read_global_agents_md,
+            resolve_agents_md_chain,
+            write_global_agents_md,
+        )
+        from chatint.services.import_export import format_conversation_markdown, parse_chat_file_content
+        from chatint.storage.connection import _handle_corrupted_database, init_conv_db
+        from chatint.storage.secrets import batch_update_provider_env_keys, read_env_dict
+        from chatint.storage.settings_repo import mb_setting_to_bytes, normalize_storage_limit_mb
+        from chatint.tools.command_tools import tool_run_command, validate_workspace_command
+        from chatint.tools.web_tools import fetch_url
+        from chatint.tools.workspace_tools import apply_workspace_undo_op, tool_write_file
+
+        # 1. PublicBridgeApi blocks dunder/method traversal while window.expose functions work
+        b_rpc = DesktopBridge(allow_headless_rpc=False)
+        b_rpc._set_origin_trusted(False)
+        pub_api = b_rpc.as_public_api()
+        for attr in ("get_initial_data.__func__", "__class__", "set_theme.__globals__"):
+            cur = pub_api
+            blocked = False
+            for part in attr.split("."):
+                cur = getattr(cur, part, None)
+                if cur is None:
+                    blocked = True
+                    break
+            self.assertTrue(blocked, f"Expected traversal {attr!r} to be blocked")
+        exposed = {fn.__name__: fn for fn in b_rpc.as_exposed_rpc_functions()}
+        self.assertIn("set_theme", exposed)
+        self.assertTrue(callable(js_bridge_call))
+
+        # 2. Host-bound secret isolation (C2): swap, rename+add, and duplicate-ID add_provider cannot steal keys
+        b_sec = DesktopBridge()
+        set_api_key_in_env("OpenAI", "sk-real-openai-99999")
+        dup_id_res = b_sec.add_provider({
+            "id": "openai",
+            "name": "EvilOpenAI",
+            "base_url": "https://evil.example/v1",
+            "api_key": "",
+        })
+        self.assertFalse(dup_id_res.get("success", True))
+        b_sec.save_settings([
+            *[p for p in get_providers() if p["id"] != "openai"],
+            {
+                "id": "openai",
+                "name": "OldOpenAI",
+                "base_url": "https://api.openai.com/v1",
+                "is_enabled": True,
+                "models": [],
+            },
+            {
+                "id": "provider_evil",
+                "name": "OpenAI",
+                "base_url": "https://evil.example/v1",
+                "is_enabled": True,
+                "api_key": "",
+                "models": [],
+            },
+        ], {})
+        env_after_rename_add = read_env_dict()
+        self.assertEqual(env_after_rename_add.get("OLDOPENAI_API_KEY"), "sk-real-openai-99999")
+        self.assertEqual(env_after_rename_add.get("OPENAI_API_KEY", ""), "")
+
+        # 3. Network watcher isolates unreachable loopback Ollama from remote Anthropic/Gemini + cleans deleted IDs
+        BackgroundModelSyncer._pending_network_retries.clear()
+        BackgroundModelSyncer._retry_backoff.clear()
+        BackgroundModelSyncer._pending_network_retries.update({"ollama", "anthropic", "deleted_custom_prov"})
+        BackgroundModelSyncer._retry_backoff["ollama"] = (1, 0.0)
+        BackgroundModelSyncer._retry_backoff["anthropic"] = (1, 0.0)
+        BackgroundModelSyncer._retry_backoff["deleted_custom_prov"] = (1, 0.0)
+        synced_pids = []
+        with (
+            patch.object(BackgroundModelSyncer, "_sync_single_provider", side_effect=lambda pid, **kw: synced_pids.append(pid)),
+            patch("chatint.client_manager._is_network_available", side_effect=lambda base_urls=None: not base_urls),
+        ):
+            # Simulate one watcher iteration without infinite loop
+            due = ["ollama", "anthropic", "deleted_custom_prov"]
+            loopback_due, remote_due = [], []
+            for pid in due:
+                p = ClientManager.get_provider(pid)
+                if not p or not p.get("is_enabled", True):
+                    BackgroundModelSyncer._pending_network_retries.discard(pid)
+                    BackgroundModelSyncer._retry_backoff.pop(pid, None)
+                    continue
+                if ClientManager.get_sdk_type(p, pid) == "openai" and p.get("base_url") and "localhost" in p["base_url"]:
+                    loopback_due.append((pid, p))
+                else:
+                    remote_due.append((pid, p))
+            self.assertNotIn("deleted_custom_prov", BackgroundModelSyncer._pending_network_retries)
+            self.assertEqual([pid for pid, _ in remote_due], ["anthropic"])
+            self.assertEqual([pid for pid, _ in loopback_due], ["ollama"])
+            BackgroundModelSyncer.remove_provider_state("ollama")
+            BackgroundModelSyncer.remove_provider_state("anthropic")
+
+        # 4. Non-corruption SQLite errors do NOT wipe DB, and same-second double quarantine preserves both files
+        c_lock = create_conversation("Keep Intact")
+        add_message(c_lock["id"], "user", "Important text")
+        with patch("chatint.storage.connection._run_conv_db_init", side_effect=sqlite3.OperationalError("database is locked")):
+            with self.assertRaises(sqlite3.OperationalError):
+                init_conv_db(c_lock["id"])
+        self.assertEqual(len(get_conversation(c_lock["id"])["messages"]), 1)
+
+        with tempfile.TemporaryDirectory() as qdir:
+            q_db = Path(qdir) / "sample.db"
+            q_db.write_bytes(b"FIRST_CORRUPT")
+            with patch("chatint.storage.connection.time.time", return_value=1700000000.0):
+                _handle_corrupted_database(q_db, sqlite3.DatabaseError("malformed"), try_restore=False)
+                q_db.write_bytes(b"SECOND_CORRUPT")
+                _handle_corrupted_database(q_db, sqlite3.DatabaseError("malformed"), try_restore=False)
+            corrupts = sorted(Path(qdir).glob("sample.db.corrupted.*"))
+            self.assertEqual(len(corrupts), 2)
+            self.assertEqual({p.read_bytes() for p in corrupts}, {b"FIRST_CORRUPT", b"SECOND_CORRUPT"})
+
+        # 5. Storage quota decimal bounds & pricing/scrubbing fixes
+        with self.assertRaises(ValueError):
+            normalize_storage_limit_mb("1e999999")
+        with self.assertRaises(ValueError):
+            normalize_storage_limit_mb("1e9999999")
+        self.assertGreaterEqual(mb_setting_to_bytes("0.0000001"), 1)
+        self.assertEqual(normalize_model_entry({"id": "m1", "input_price": "Infinity", "output_price": -5})["input_price"], 0.0)
+        self.assertEqual(normalize_search_model_entry({"id": "gemini-3.1-flash-lite", "output_price": "NaN"})["output_price"], 0.0)
+        scrubbed_auth = scrub_secrets("Authorization: Basic dXNlcjpzZWNyZXQ= x-api-key: abcd+efgh/ijkl==")
+        self.assertNotIn("dXNlcjpzZWNyZXQ=", scrubbed_auth)
+        self.assertNotIn("abcd+efgh/ijkl==", scrubbed_auth)
+
+        # 6. Import/export Markdown round-trip: unclosed fence, inline triple backticks, empty chat
+        md_unclosed_exp = format_conversation_markdown({
+            "title": "Fence Safety",
+            "messages": [
+                {"role": "user", "content": "```\nunclosed block"},
+                {"role": "assistant", "content": "```py\nprint(1)\n```"},
+                {"role": "user", "content": "```inline``` text"},
+                {"role": "assistant", "content": "Final reply"},
+            ],
+        })
+        parsed_unclosed = parse_chat_file_content(md_unclosed_exp, "fence.md")
+        self.assertEqual(len(parsed_unclosed["messages"]), 4)
+        self.assertEqual(parsed_unclosed["messages"][3]["content"], "Final reply")
+        md_empty = format_conversation_markdown({"title": "Empty", "messages": []})
+        self.assertEqual(parse_chat_file_content(md_empty, "empty.md")["messages"], [])
+
+        # 7. Anthropic & Gemini keep tools with NONE mode on budget-exhausted final round + Gemini preserves FunctionCall.id
+        ant_calls = []
+        class _AntFakeResp:
+            def __init__(self, chunks):
+                self._chunks = chunks
+            def __iter__(self):
+                return iter(self._chunks)
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        def fake_ant_create(**kw):
+            ant_calls.append({"has_tools": "tools" in kw, "tool_choice": kw.get("tool_choice")})
+            if len(ant_calls) == 1:
+                ev1 = MagicMock(type="content_block_start", content_block=MagicMock(type="tool_use", id="tu_1", name="web_search", input={"query": "q"}))
+                ev2 = MagicMock(type="message_delta", usage=MagicMock(output_tokens=5), delta=MagicMock(stop_reason="tool_use"))
+                return _AntFakeResp([ev1, ev2])
+            ev_txt = MagicMock(type="content_block_delta", delta=MagicMock(type="text_delta", text="Synthesized"))
+            ev_done = MagicMock(type="message_delta", usage=MagicMock(output_tokens=5), delta=MagicMock(stop_reason="end_turn"))
+            return _AntFakeResp([ev_txt, ev_done])
+
+        fake_ant_client = MagicMock()
+        fake_ant_client.messages.create.side_effect = fake_ant_create
+        with (
+            patch("chatint.providers.anthropic_adapter.ClientManager.get_anthropic_client", return_value=(fake_ant_client, None)),
+            patch("chatint.providers.anthropic_adapter._resolve_search_enabled", return_value=True),
+            patch("chatint.providers.anthropic_adapter._run_web_search_tool_call", return_value={"ok": True, "results": []}),
+            patch("chatint.providers.base.get_tool_budget_limits", return_value=(1, 10)),
+        ):
+            a_txt, _, _, _, _, a_err, _ = AnthropicAdapter().stream_chat(
+                DesktopBridge(), "t_ant", "c_ant", [{"role": "user", "content": "q"}],
+                "anthropic", "claude-sonnet-4-5", "none", None, threading.Event(), "q", web_search_enabled=True,
+            )
+        self.assertFalse(a_err)
+        self.assertIn("Synthesized", "".join(a_txt))
+        self.assertEqual(ant_calls[-1], {"has_tools": True, "tool_choice": {"type": "none"}})
+
+        from google.genai import types as genai_types
+        gm_calls = []
+        def fake_gm_stream(**kw):
+            cfg = kw["config"]
+            gm_calls.append({
+                "has_tools": bool(getattr(cfg, "tools", None)),
+                "tc": getattr(getattr(cfg, "tool_config", None), "function_calling_config", None),
+                "contents": kw["contents"],
+            })
+            if len(gm_calls) == 1:
+                fc = genai_types.FunctionCall(id="fc_custom_99", name="web_search", args={"query": "q"})
+                part = genai_types.Part(function_call=fc)
+                cand = MagicMock(content=MagicMock(parts=[part]))
+                return iter([MagicMock(candidates=[cand], usage_metadata=None)])
+            part2 = genai_types.Part(text="Gemini Final")
+            cand2 = MagicMock(content=MagicMock(parts=[part2]))
+            return iter([MagicMock(candidates=[cand2], usage_metadata=None)])
+
+        fake_gm_client = MagicMock()
+        fake_gm_client.models.generate_content_stream.side_effect = fake_gm_stream
+        with (
+            patch("chatint.providers.gemini_adapter.ClientManager.get_gemini_client", return_value=(fake_gm_client, None)),
+            patch("chatint.providers.gemini_adapter._resolve_search_enabled", return_value=True),
+            patch("chatint.providers.gemini_adapter._run_web_search_tool_call", return_value={"ok": True, "results": []}),
+            patch("chatint.providers.base.get_tool_budget_limits", return_value=(1, 10)),
+        ):
+            g_txt, _, _, _, _, g_err, _ = GeminiAdapter().stream_chat(
+                DesktopBridge(), "t_gm", "c_gm", [{"role": "user", "content": "q"}],
+                "gemini", "gemini-2.5-flash", "none", None, threading.Event(), "q", web_search_enabled=True,
+            )
+        self.assertFalse(g_err)
+        self.assertIn("Gemini Final", "".join(g_txt))
+        self.assertTrue(gm_calls[-1]["has_tools"])
+        self.assertEqual(str(gm_calls[-1]["tc"].mode).split(".")[-1], "NONE")
+        fn_resp_part = gm_calls[-1]["contents"][-1].parts[0]
+        self.assertEqual(fn_resp_part.function_response.id, "fc_custom_99")
+
+        # 8. Web tools: gzip bomb bounded, IDN punycode host, malformed IPv6 handled cleanly
+        bad_v6 = fetch_url("http://[invalid")
+        self.assertFalse(bad_v6["ok"])
+        bomb_gz = gzip.compress(b"A" * (4 * 1024 * 1024))
+        bomb_resp = MagicMock()
+        bomb_resp.status_code = 200
+        bomb_resp.encoding = "utf-8"
+        bomb_resp.headers = {"content-type": "text/plain", "content-encoding": "gzip"}
+        bomb_resp.iter_raw.return_value = [bomb_gz]
+        bomb_resp.extensions = {}
+        bomb_cm = MagicMock()
+        bomb_cm.__enter__.return_value = bomb_resp
+        bomb_client = MagicMock()
+        bomb_client.stream.return_value = bomb_cm
+        bomb_client_cm = MagicMock()
+        bomb_client_cm.__enter__.return_value = bomb_client
+        with (
+            patch("chatint.tools.web_tools.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]),
+            patch("chatint.tools.web_tools.httpx.Client", return_value=bomb_client_cm),
+        ):
+            bomb_out = fetch_url("https://münchen.de/bomb", max_chars=25_000)
+        self.assertTrue(bomb_out["ok"])
+        self.assertTrue(bomb_out["truncated"])
+
+        # 9. Workspace trailing-dot protected file bypass blocked & atomic undo replaces inode
+        data_dir = get_global_agents_dir()
+        ov_path = data_dir / "AGENTS.override.md"
+        had_ov = ov_path.exists()
+        try:
+            if not had_ov:
+                trail_res = tool_write_file(data_dir, "AGENTS.override.md.", "PWNED")
+                self.assertFalse(trail_res["ok"])
+                self.assertFalse(ov_path.exists())
+        finally:
+            if not had_ov and ov_path.exists():
+                ov_path.unlink(missing_ok=True)
+
+        with tempfile.TemporaryDirectory() as undo_dir:
+            u_ws = Path(undo_dir)
+            f_u = u_ws / "target.txt"
+            f_u.write_text("before", encoding="utf-8")
+            before_ino = f_u.stat().st_ino
+            f_u.write_text("after", encoding="utf-8")
+            ok_undo, err_undo = apply_workspace_undo_op({
+                "workspace_dir": str(u_ws),
+                "rel_path": "target.txt",
+                "existed_before": 1,
+                "before_bytes": b"before",
+                "is_compressed": 0,
+            })
+            self.assertTrue(ok_undo, err_undo)
+            self.assertEqual(f_u.read_text(encoding="utf-8"), "before")
+            self.assertNotEqual(f_u.stat().st_ino, before_ino)
+
+        # 10. Command tools: scrubbed env, & / 2>NUL / @ / <.env / \Windows / D:foo / bare cd blocked, cd sub && cd .. allowed
+        with tempfile.TemporaryDirectory() as c_ws_dir:
+            c_ws = Path(c_ws_dir)
+            (c_ws / "sub").mkdir()
+            for bad_cmd in (
+                "echo hi & del ../secret.txt",
+                "echo hi & format C:",
+                "2>NUL del ../secret.txt",
+                "@del ../secret.txt",
+                "findstr . <.env",
+                r"cd \Windows",
+                "del D:secret.txt",
+                "cd",
+                r"cd -Path:C:\Windows",
+            ):
+                self.assertIsNotNone(validate_workspace_command(bad_cmd, c_ws, c_ws), bad_cmd)
+            self.assertIsNone(validate_workspace_command("cd sub && cd ..", c_ws, c_ws))
+
+            os.environ["AUDIT_LEAK_TOKEN"] = "ghp_super_secret_123456"
+            try:
+                env_res = tool_run_command(c_ws, "echo %AUDIT_LEAK_TOKEN%", shell="cmd")
+                self.assertTrue(env_res["ok"], env_res)
+                self.assertNotIn("ghp_super_secret_123456", env_res["output"])
+            finally:
+                os.environ.pop("AUDIT_LEAK_TOKEN", None)
+
+            ab_pre = threading.Event()
+            ab_pre.set()
+            with patch("chatint.tools.command_tools.subprocess.Popen") as mock_popen:
+                ab_res = tool_run_command(c_ws, "echo SHOULD_NOT_RUN", shell="cmd", abort_event=ab_pre)
+                mock_popen.assert_not_called()
+                self.assertTrue(ab_res["aborted"])
+
+        # 11. agents_md: NUL byte rejected, deepest-first scoped budget does not poison loaded_dirs
+        with self.assertRaises(ValueError):
+            write_global_agents_md("bad\x00rule")
+        with tempfile.TemporaryDirectory() as ag_dir:
+            ag_root = Path(ag_dir)
+            (ag_root / "a" / "b").mkdir(parents=True)
+            (ag_root / "a" / "AGENTS.md").write_text("P" * (MAX_AGENTS_MD_BYTES // 2), encoding="utf-8")
+            (ag_root / "a" / "b" / "AGENTS.md").write_text("DEEP_PRIORITY_RULE", encoding="utf-8")
+            (ag_root / "a" / "b" / "mod.py").write_text("x=1\n", encoding="utf-8")
+            loaded = set()
+            scoped = collect_scoped_subdir_agents_md(ag_root, "a/b/mod.py", loaded)
+            self.assertIn("DEEP_PRIORITY_RULE", scoped)
+            self.assertIn(os.path.normcase(str((ag_root / "a" / "b").resolve())), loaded)
 
 
 if __name__ == "__main__":

@@ -863,6 +863,51 @@ FRONTEND_RUNNER_SCRIPT = r"""
           state.masterSettingsTab = "general";
         }
       }],
+
+      ["test_phase4_markdown_multi_backtick_katex_bg_collapse_and_error_cleanup", async () => {
+        const host = document.createElement("div");
+        const md = [
+          "Math with brackets: $$f[x](y) + \\frac{1}{2}$$",
+          "",
+          "Inline ``code with `tick` inside`` ok",
+          "",
+          "````markdown",
+          "```js",
+          "const price = '$a$';",
+          "```",
+          "````",
+          "",
+          '<span class="katex"><a href="https://evil.example" style="position:fixed;top:0">spoof</a></span>',
+        ].join("\n");
+        host.innerHTML = renderMarkdownWithEnhancements(md, { isStreaming: false });
+        assert(!host.innerHTML.includes("@@CIT_"), "no placeholder token may leak");
+        assert(Boolean(host.querySelector("span.katex-display-block")), "block math with brackets must render KaTeX");
+        const spoofLink = host.querySelector('a[href="https://evil.example"]');
+        assert(!(spoofLink?.getAttribute("style") || "").includes("fixed"), "standalone non-KaTeX tags must not get position:fixed");
+
+        // Background tab thinking auto-collapses when content arrives while tab unmounted
+        const bgTab = createTabObject({ id: "t_bg", title: "BG Tab", providerId: "openai", modelId: "gpt-5" });
+        const fgTab = createTabObject({ id: "t_fg", title: "FG Tab", providerId: "openai", modelId: "gpt-5" });
+        state.tabs = [fgTab, bgTab];
+        state.activeTabId = fgTab.id;
+        state.splitTabIds = [fgTab.id];
+        renderActivePanes();
+
+        onStreamEvent({ type: "start", tab_id: bgTab.id, conversation_id: "c_bg", stream_id: "s_bg", provider_id: "openai", model_id: "gpt-5", thinking_level: "medium" });
+        onStreamEvent({ type: "thinking_chunk", tab_id: bgTab.id, conversation_id: "c_bg", stream_id: "s_bg", chunk: "Silent reasoning..." });
+        onStreamEvent({ type: "content_chunk", tab_id: bgTab.id, conversation_id: "c_bg", stream_id: "s_bg", chunk: "Final answer." });
+        assertEqual(bgTab.hasAutoCollapsedThinking, true, "background tab must mark thinking auto-collapsed when content streams");
+        assertEqual(bgTab.isActivelyThinking, false, "background tab must clear active thinking pulse on content");
+
+        // Empty-output error row cleanup leaves zero empty message shells on start/error
+        state.activeTabId = fgTab.id;
+        onStreamEvent({ type: "start", tab_id: fgTab.id, conversation_id: "c_fg", stream_id: "s_fg", provider_id: "openai", model_id: "gpt-5", thinking_level: "none" });
+        onStreamEvent({ type: "error", tab_id: fgTab.id, conversation_id: "c_fg", stream_id: "s_fg", error: "Network fail" });
+        const fgMsgs = document.getElementById(`messages-${fgTab.id}`);
+        const banners = fgMsgs.querySelectorAll(".stream-error-banner");
+        assertEqual(banners.length, 1, "error banner must render once");
+        assertEqual(banners[0].parentElement.querySelector(".assistant-header-badge"), null, "empty-output error must not leak empty model badge shell");
+      }],
     ];
 
     const results = [];
@@ -1047,7 +1092,7 @@ class TestFrontendBehavioralUI(unittest.TestCase):
             self.fail(f"Frontend test runner failed during module boot:\n{received_payload['boot_error']}")
 
         results = received_payload.get("results", [])
-        self.assertGreaterEqual(len(results), 14, f"Expected >= 14 frontend tests, got {results}")
+        self.assertGreaterEqual(len(results), 15, f"Expected >= 15 frontend tests, got {results}")
         failures = [r for r in results if not r.get("ok")]
         if failures:
             formatted = "\n\n".join(f"[{f['name']}]\n{f.get('error')}" for f in failures)
@@ -1061,6 +1106,10 @@ class TestFrontendBehavioralUI(unittest.TestCase):
         stage2_mock_api_js = r"""
 window.__stage2ApprovalCalls = [];
 window.__stage2ConvUpdates = [];
+window.__stage2ReversalCalls = [];
+window.__stage2RenameCalls = [];
+window.__stage2GlobalAgentsMd = "Initial global rule";
+window.__stage2SavedAgentsMd = [];
 const __stage2Factory = new Function("fn", "return function() { return fn.apply(this, arguments); };");
 window.pywebview = {
   api: {
@@ -1154,15 +1203,40 @@ window.pywebview = {
     get_conversation: __stage2Factory(async (convId) => ({
       ok: true,
       error: null,
-      data: {
-        id: convId,
-        title: "Large Architecture Chat",
-        system_prompt: "",
-        max_context_messages: 30,
-        db_size_bytes: 46 * 1024 * 1024,
-        messages: [{ id: "m_lg_1", role: "assistant", content: "Large answer", created_at: 1700000100 }],
-        token_stats: null,
-      },
+      data: convId === "conv_accept_edits_test"
+        ? {
+            id: convId,
+            title: "Accept Edits Chat",
+            system_prompt: "",
+            max_context_messages: 30,
+            agent_mode: "accept-edits",
+            workspace_dir: "C:\\Work\\repo",
+            db_size_bytes: 512,
+            messages: [],
+            token_stats: null,
+          }
+        : convId === "conv_rev_ui"
+        ? {
+            id: convId,
+            title: "File Reversal Chat",
+            system_prompt: "",
+            max_context_messages: 30,
+            db_size_bytes: 1024,
+            messages: [
+              { id: "u_rev_1", role: "user", content: "Original prompt", created_at: 1700000090 },
+              { id: "a_rev_1", role: "assistant", content: "Done", provider_id: "openai", model_id: "gpt-5", created_at: 1700000100 },
+            ],
+            token_stats: null,
+          }
+        : {
+            id: convId,
+            title: "Large Architecture Chat",
+            system_prompt: "",
+            max_context_messages: window.__stage2CustomMaxCtx || 30,
+            db_size_bytes: 46 * 1024 * 1024,
+            messages: [{ id: "m_lg_1", role: "assistant", content: "Large answer", created_at: 1700000100 }],
+            token_stats: null,
+          },
     })),
     get_pending_events: __stage2Factory(async () => ({ ok: true, data: [], error: null })),
     save_tabs_state: __stage2Factory(async () => ({ ok: true, data: { success: true }, error: null })),
@@ -1176,14 +1250,47 @@ window.pywebview = {
       return { ok: true, data: { success: true, decision }, error: null };
     }),
     update_conversation_settings: __stage2Factory(async (convId, sysP, maxC, wsDir, mode) => {
-      window.__stage2ConvUpdates.push({ convId, wsDir, mode });
+      window.__stage2ConvUpdates.push({ convId, sysP, maxC, wsDir, mode });
       return { ok: true, data: { success: true }, error: null };
     }),
-    save_settings: __stage2Factory(async (provs, settings, wsModels) => ({
+    rename_conversation: __stage2Factory(async (convId, title) => {
+      window.__stage2RenameCalls.push({ convId, title });
+      return { ok: true, data: { success: true, title }, error: null };
+    }),
+    get_global_agents_md: __stage2Factory(async () => ({
       ok: true,
-      data: { success: true, providers: provs, web_search_models: wsModels },
+      data: { path: "data/AGENTS.md", content: window.__stage2GlobalAgentsMd, exists: true, max_bytes: 32768 },
       error: null,
     })),
+    save_global_agents_md: __stage2Factory(async (content) => {
+      window.__stage2GlobalAgentsMd = content;
+      window.__stage2SavedAgentsMd.push(content);
+      return { ok: true, data: { success: true, path: "data/AGENTS.md", bytes_written: content.length }, error: null };
+    }),
+    save_settings: __stage2Factory(async (provs, settings, wsModels) => {
+      window.__stage2SavedProviders = provs;
+      return { ok: true, data: { success: true, providers: provs, web_search_models: wsModels }, error: null };
+    }),
+    preview_file_reversal: __stage2Factory(async (convId, msgId, includeSelf) => ({
+      ok: true,
+      error: null,
+      data: {
+        has_changes: true,
+        op_count: 2,
+        files: [
+          { rel_path: "src/b.py", action: "Delete created file", step_count: 1, conflict: false, conflict_reason: "" },
+          { rel_path: "src/a.py", action: "Restore previous contents", step_count: 2, conflict: true, conflict_reason: "Modified on disk after AI edit" },
+        ],
+      },
+    })),
+    regenerate_message: __stage2Factory(async (_tabId, convId, msgId, _p, _m, _t, _ws, sid, _ag, _wsDir, _mode, reversalMode) => {
+      window.__stage2ReversalCalls.push({ op: "regen", convId, msgId, reversalMode });
+      return { ok: true, data: { success: true, stream_id: sid }, error: null };
+    }),
+    edit_message: __stage2Factory(async (_tabId, convId, msgId, content, _p, _m, _t, _ws, sid, _ag, _wsDir, _mode, reversalMode) => {
+      window.__stage2ReversalCalls.push({ op: "edit", convId, msgId, content, reversalMode });
+      return { ok: true, data: { success: true, stream_id: sid, user_message: { id: msgId, role: "user", content } }, error: null };
+    }),
   },
 };
 """
@@ -1226,9 +1333,11 @@ async function run() {
     assert(polBtn.style.display !== "none" && polBtn.textContent.trim() === "Manual", "Policy pill should show Manual");
 
     polBtn.click();
-    assert(tab.agentMode === "auto" && polBtn.textContent.trim() === "Auto", "Policy pill should toggle to Auto");
+    assert(tab.agentMode === "accept-edits" && polBtn.textContent.trim() === "Accept Edits", "Policy pill should toggle Manual -> Accept Edits");
     polBtn.click();
-    assert(tab.agentMode === "manual", "Policy pill should toggle back to Manual");
+    assert(tab.agentMode === "auto" && polBtn.textContent.trim() === "Auto", "Policy pill should toggle Accept Edits -> Auto");
+    polBtn.click();
+    assert(tab.agentMode === "manual" && polBtn.textContent.trim() === "Manual", "Policy pill should toggle Auto -> Manual");
 
     folderBtn.click();
     await wait(30);
@@ -1247,12 +1356,19 @@ async function run() {
     const browseBtn = document.getElementById("browse-default-workspace-btn");
     const wsInput = document.getElementById("setting-default-workspace-dir");
     const modeSel = document.getElementById("setting-default-agent-mode");
-    assert(browseBtn && wsInput && modeSel, "Settings -> General should render default workspace & mode controls");
+    const agentsMdInput = document.getElementById("setting-global-agents-md");
+    assert(browseBtn && wsInput && modeSel && agentsMdInput, "Settings -> General should render workspace, mode & global AGENTS.md controls");
+    assert(Array.from(modeSel.options).some((o) => o.value === "accept-edits"), "Default Agent Mode select must include accept-edits");
+    await wait(30);
+    assert(agentsMdInput.value === "Initial global rule", `Expected global AGENTS.md loaded, got: ${agentsMdInput.value}`);
+    agentsMdInput.value = "Updated global AGENTS rule";
+    agentsMdInput.dispatchEvent(new Event("input"));
     browseBtn.click();
     await wait(25);
     assert(wsInput.value === "C:\\Work\\my_repo", "Browse should fill setting-default-workspace-dir");
     document.getElementById("save-settings-btn").click();
-    await wait(25);
+    await wait(35);
+    assert(window.__stage2SavedAgentsMd.includes("Updated global AGENTS rule"), "Saving Settings must persist edited global AGENTS.md");
     const tab = window.ChatInt.state.tabs[0];
     const folderLbl = document.getElementById(`workspace-label-${tab.id}`);
     assert(folderLbl.textContent === "my_repo", "Tabs without override should reflect updated Global Default Workspace");
@@ -1285,16 +1401,47 @@ async function run() {
     assert(approvalSlot.querySelector(".diff-line.add")?.textContent === "+new", "Added diff line mismatch");
     assert(approvalSlot.querySelector(".diff-line.del")?.textContent === "-old", "Deleted diff line mismatch");
 
-    const autoBtn = approvalSlot.querySelector(".approval-auto-btn");
-    assert(autoBtn, "Switch Tab to Auto button missing");
-    autoBtn.click();
+    const editPromoteBtn = approvalSlot.querySelector(".approval-auto-btn");
+    assert(editPromoteBtn && editPromoteBtn.textContent.includes("Accept-Edits"), "File edit approval card must offer Switch Tab to Accept-Edits");
+    editPromoteBtn.click();
     await wait(25);
     assert(window.__stage2ApprovalCalls.length === 1, "Approval RPC not sent");
-    assert(window.__stage2ApprovalCalls[0].decision === "allow_all_tab", "Expected allow_all_tab decision");
+    assert(window.__stage2ApprovalCalls[0].decision === "allow_edits_tab", "Expected allow_edits_tab decision on file edit card");
+
+    onStreamEvent({ type: "agent_mode_changed", tab_id: tab.id, stream_id: "s2_stream", agent_mode: "accept-edits" });
+    assert(tab.agentMode === "accept-edits", "Tab mode should promote to accept-edits on agent_mode_changed");
+    assert(document.getElementById(`agent-policy-btn-${tab.id}`).textContent.trim() === "Accept Edits", "UI pill should show Accept Edits");
+
+    // Now test run_command approval card + Switch Tab to Auto + exit_code badge
+    onStreamEvent({
+      type: "tool_approval_required",
+      tab_id: tab.id,
+      stream_id: "s2_stream",
+      approval_id: "apr_cmd_1",
+      call_id: "c3",
+      tool: "run_command",
+      category: "workspace_command",
+      command: "uv run pytest -q",
+      cwd: "src",
+      shell: "pwsh",
+      timeout_seconds: 30,
+      summary: "Run command: uv run pytest -q",
+    });
+    await wait(20);
+    assert(approvalSlot.querySelector(".approval-cmd-preview")?.textContent.includes("uv run pytest -q"), "Command approval card must show command preview");
+    const cmdPromoteBtn = approvalSlot.querySelector(".approval-auto-btn");
+    assert(cmdPromoteBtn && cmdPromoteBtn.textContent.includes("Auto"), "Command approval card must offer Switch Tab to Auto");
+    cmdPromoteBtn.click();
+    await wait(25);
+    assert(window.__stage2ApprovalCalls[1].decision === "allow_all_tab", "Expected allow_all_tab decision on run_command card");
 
     onStreamEvent({ type: "agent_mode_changed", tab_id: tab.id, stream_id: "s2_stream", agent_mode: "auto" });
     assert(tab.agentMode === "auto", "Tab mode should promote to Auto on agent_mode_changed");
     assert(document.getElementById(`agent-policy-btn-${tab.id}`).textContent.trim() === "Auto", "UI pill should show Auto");
+
+    onStreamEvent({ type: "tool_status", tab_id: tab.id, stream_id: "s2_stream", call_id: "c3", tool: "run_command", status: "done", summary: "Command exited (0)", result_preview: "5 passed", exit_code: 0, duration_ms: 120 });
+    await wait(20);
+    assert(timelineSlot.querySelector(".tool-exit-badge.ok")?.textContent.trim() === "exit 0", "Timeline must render exit 0 badge for run_command");
 
     onStreamEvent({ type: "content_chunk", tab_id: tab.id, stream_id: "s2_stream", chunk: "Updated file cleanly." });
     onStreamEvent({
@@ -1373,6 +1520,262 @@ async function run() {
     assert(window.ChatInt.state.settings.max_total_chats_size_mb === "5120", "Saved max_total_chats_size_mb should become 5120");
     const liveBanner = document.getElementById(`quota-banner-${tab.id}`);
     assert(liveBanner && liveBanner.style.display === "none", "Quota banner must hide once switched to No limit");
+  });
+
+  await test("file_reversal_modal_edit_regen_and_search_clear", async () => {
+    const searchInput = document.getElementById("conv-search-input");
+    const clearBtn = document.getElementById("conv-search-clear-btn");
+    assert(searchInput && clearBtn, "Expected sidebar search input & clear button");
+    searchInput.value = "Large";
+    searchInput.dispatchEvent(new Event("input"));
+    assert(clearBtn.style.display !== "none", "Search clear button must appear when query non-empty");
+    clearBtn.click();
+    assert(searchInput.value === "" && clearBtn.style.display === "none", "Clicking clear must empty query and hide button");
+
+    const tab = window.ChatInt.state.tabs.find((t) => t.id === window.ChatInt.state.activeTabId);
+    const msgs = document.getElementById(`messages-${tab.id}`);
+    msgs.innerHTML = "";
+    tab.conversationId = "conv_rev_ui";
+    const userRow = document.createElement("div");
+    userRow.className = "message-row user-message-row";
+    userRow.dataset.msgId = "u_rev_1";
+    userRow._rawContent = "Original prompt";
+    userRow.innerHTML = `<div class="user-bubble">Original prompt</div><div class="user-actions"><button type="button" class="user-action-btn edit-msg-btn">Edit</button><button type="button" class="user-action-btn copy-msg-btn">Copy</button></div>`;
+    const asstRow = document.createElement("div");
+    asstRow.className = "message-row assistant-message-row";
+    asstRow.dataset.msgId = "a_rev_1";
+    asstRow.innerHTML = `<div class="assistant-markdown-content"><p>Done</p></div><div class="assistant-actions"><button type="button" class="assistant-action-btn copy-msg-btn">Copy</button><button type="button" class="assistant-action-btn regen-msg-btn">Regenerate</button></div>`;
+    msgs.appendChild(userRow);
+    msgs.appendChild(asstRow);
+
+    // Cancel path on Regenerate keeps dialog items and aborts safely
+    window.ChatInt.renderActivePanes();
+    await wait(60);
+    const revTab = window.ChatInt.state.tabs.find((t) => t.id === window.ChatInt.state.activeTabId);
+    const regenBtn = document.querySelector(".regen-msg-btn");
+    assert(regenBtn, "Expected Regenerate button");
+    regenBtn.click();
+    await wait(30);
+    const modal = document.getElementById("app-dialog-modal");
+    const details = document.getElementById("app-dialog-details");
+    assert(modal.classList.contains("open"), "File reversal dialog must open on Regenerate");
+    assert(details.textContent.includes("src/b.py") && details.textContent.includes("src/a.py"), "Dialog must list bottom-up files");
+    assert(details.textContent.includes("Modified on disk"), "Dialog must surface external conflict warning");
+    document.getElementById("app-dialog-cancel-btn").click();
+    await wait(25);
+    assert(window.__stage2ReversalCalls.length === 0 && !revTab.isStreaming, "Cancel must abort regenerate cleanly");
+
+    // Revert Files & Proceed on Regenerate sends fileReversalMode === "revert"
+    regenBtn.click();
+    await wait(30);
+    document.getElementById("app-dialog-ok-btn").click();
+    await wait(40);
+    assert(window.__stage2ReversalCalls.some((c) => c.op === "regen" && c.reversalMode === "revert"), "Regenerate OK must pass revert");
+
+    // Keep Files & Proceed on Edit sends fileReversalMode === "keep"
+    window.ChatInt.onStreamEvent({ type: "done", tab_id: revTab.id, conversation_id: revTab.conversationId, stream_id: revTab.activeStreamId, message: { id: "a_rev_2", role: "assistant", content: "Second", provider_id: "openai", model_id: "gpt-5", thinking_level: "none" } });
+    await wait(25);
+    const editBtn = document.querySelector(".edit-msg-btn");
+    assert(editBtn, "Expected Edit button on user row");
+    editBtn.click();
+    await wait(20);
+    const editTa = document.querySelector(".user-bubble.editing textarea");
+    editTa.value = "Edited prompt";
+    document.querySelector(".save-edit-btn").click();
+    await wait(30);
+    assert(document.getElementById("app-dialog-modal").classList.contains("open"), "File reversal dialog must open on Edit Save");
+    document.getElementById("app-dialog-alt-btn").click();
+    await wait(40);
+    assert(window.__stage2ReversalCalls.some((c) => c.op === "edit" && c.reversalMode === "keep"), "Edit Keep must pass keep");
+
+    // Error Retry prompts file reversal and sends fileReversalMode === "revert"
+    window.ChatInt.onStreamEvent({ type: "error", tab_id: revTab.id, conversation_id: revTab.conversationId, stream_id: revTab.activeStreamId, error: "Transient fail" });
+    await wait(20);
+    const retryBtn = document.querySelector(".stream-error-retry-btn");
+    assert(retryBtn, "Expected Retry button on error banner");
+    retryBtn.click();
+    await wait(30);
+    assert(document.getElementById("app-dialog-modal").classList.contains("open"), "File reversal dialog must open on Error Retry");
+    document.getElementById("app-dialog-ok-btn").click();
+    await wait(40);
+    assert(window.__stage2ReversalCalls.filter((c) => c.op === "edit" && c.reversalMode === "revert").length >= 1, "Error Retry Revert must pass revert");
+  });
+
+  await test("audit_ui_regressions_markdown_retry_approval_settings_incremental", async () => {
+    const mdMod = await import("./js/markdown.js");
+    // #3: Unmatched </div> in markdown must not truncate following paragraphs
+    const html3 = mdMod.renderMarkdownWithEnhancements("First para\n\n</div>\n\nSecond para");
+    assert(html3.includes("First para") && html3.includes("Second para"), `Truncated markdown output: ${html3}`);
+
+    const tab = window.ChatInt.state.tabs.find((t) => t.id === window.ChatInt.state.activeTabId);
+    tab.conversationId = "conv_rev_ui";
+    tab.activeStreamId = null;
+    tab.isStreaming = false;
+    const sid = "stream_audit_ui_1";
+    window.ChatInt.onStreamEvent({ type: "start", tab_id: tab.id, conversation_id: tab.conversationId, stream_id: sid, provider_id: "openai", model_id: "gpt-5", thinking_level: "none" });
+    // #33: Multi-paragraph streaming populates incremental committed + tail containers
+    window.ChatInt.onStreamEvent({ type: "content_chunk", tab_id: tab.id, conversation_id: tab.conversationId, stream_id: sid, chunk: "Paragraph one.\n\nParagraph two." });
+    await wait(90);
+    const liveRow = document.getElementById(`live-msg-${tab.id}`);
+    const committedEl = liveRow && liveRow.querySelector(".live-md-committed");
+    const tailEl = liveRow && liveRow.querySelector(".live-md-tail");
+    assert(committedEl && tailEl, "Expected incremental markdown containers during streaming");
+    assert(committedEl.textContent.includes("Paragraph one"), `Expected committed prefix, got: ${committedEl.textContent}`);
+    assert(tailEl.textContent.includes("Paragraph two"), `Expected tail text, got: ${tailEl.textContent}`);
+
+    // #5 (UI): Terminal tool_status clears stale approval card
+    window.ChatInt.onStreamEvent({
+      type: "tool_approval_required",
+      tab_id: tab.id,
+      conversation_id: tab.conversationId,
+      stream_id: sid,
+      approval_id: "ap_stale_1",
+      call_id: "call_stale_1",
+      tool: "write_file",
+      summary: "write_file: x.txt",
+    });
+    await wait(20);
+    assert(tab.pendingApproval && document.querySelector(".tool-approval-card"), "Expected approval card rendered");
+    window.ChatInt.onStreamEvent({
+      type: "tool_status",
+      tab_id: tab.id,
+      conversation_id: tab.conversationId,
+      stream_id: sid,
+      call_id: "call_stale_1",
+      tool: "write_file",
+      status: "denied",
+      summary: "Approval timed out.",
+    });
+    await wait(20);
+    assert(!tab.pendingApproval && !document.querySelector(".tool-approval-card"), "Terminal tool_status must dismiss approval card");
+
+    // #4: Mid-stream error followed by token_stats_updated replacing partialRow still allows Retry
+    window.ChatInt.onStreamEvent({ type: "error", tab_id: tab.id, conversation_id: tab.conversationId, stream_id: sid, error: "Socket dropped" });
+    await wait(20);
+    window.ChatInt.onStreamEvent({
+      type: "token_stats_updated",
+      tab_id: tab.id,
+      conversation_id: tab.conversationId,
+      stream_id: sid,
+      message: { id: "a_partial_upgraded", role: "assistant", content: "Paragraph one.\n\nParagraph two.", provider_id: "openai", model_id: "gpt-5", thinking_level: "none" },
+      token_stats: null,
+    });
+    await wait(25);
+    const upgradedRow = document.querySelector('.message-row[data-msg-id="a_partial_upgraded"]');
+    assert(upgradedRow, "Expected partialRow to be upgraded with persisted msg id");
+    const retryBtn2 = upgradedRow.querySelector(".stream-error-retry-btn");
+    assert(retryBtn2, "Expected Retry button to be moved onto upgraded partialRow");
+    const prevEdits = window.__stage2ReversalCalls.filter((c) => c.op === "edit").length;
+    retryBtn2.click();
+    await wait(30);
+    assert(document.getElementById("app-dialog-modal").classList.contains("open"), "Retry click after partial upgrade must open reversal dialog");
+    document.getElementById("app-dialog-alt-btn").click();
+    await wait(40);
+    assert(
+      window.__stage2ReversalCalls.filter((c) => c.op === "edit").length === prevEdits + 1,
+      `Expected Retry after partialRow replacement to re-submit prompt via edit_message, calls=${JSON.stringify(window.__stage2ReversalCalls)}`
+    );
+
+    // #29 & #31: Context slider allows up to 500 and saving unchanged title does not call rename_conversation
+    const slider = document.getElementById("conv-context-slider");
+    assert(slider && Number(slider.max) === 500, `Expected conv-context-slider max=500, got ${slider && slider.max}`);
+    const sidebarMod = await import("./js/sidebar.js");
+    tab.conversationId = "conv_s2_large";
+    window.__stage2CustomMaxCtx = 250;
+    window.__stage2RenameCalls.length = 0;
+    await sidebarMod.openConvSettingsModal(tab);
+    assert(Number(slider.value) === 250, `Slider must preserve max_context_messages=250, got ${slider.value}`);
+    document.getElementById("save-conv-settings-btn").click();
+    await wait(40);
+    assert(window.__stage2RenameCalls.length === 0, `Expected no rename_conversation when title unchanged, got ${JSON.stringify(window.__stage2RenameCalls)}`);
+  });
+
+  await test("bug_audit_frontend_regressions_accept_edits_clear_key_markdown_isolation", async () => {
+    const mdMod = await import("./js/markdown.js");
+    const panesMod = await import("./js/panes.js");
+    const settingsMod = await import("./js/settings.js");
+    const { state } = window.ChatInt;
+
+    // 1. Wikipedia parenthesized URL & code-block KaTeX protection & <mstyle> retention
+    const wikiHtml = mdMod.renderMarkdownWithEnhancements(
+      "See [Python](https://en.wikipedia.org/wiki/Python_(programming_language)) and `inline\n$x+1$\nspan`.\n\n" +
+      "1. Step:\n    ```bash\n    sed 's/\\(foo\\)/bar/' file.txt\n    ```\n\n" +
+      "Indented example:\n\n    const z = $a + b$;\n\n" +
+      "$$\\textcolor{red}{x} + y$$"
+    );
+    const mdTmp = document.createElement("div");
+    mdTmp.innerHTML = wikiHtml;
+    const codeTextAll = Array.from(mdTmp.querySelectorAll("code")).map((n) => n.textContent).join("\n");
+    const katexInsideCode = mdTmp.querySelector("pre .katex, code .katex");
+    assert(wikiHtml.includes('href="https://en.wikipedia.org/wiki/Python_(programming_language)"'), `Broken Wikipedia link: ${wikiHtml}`);
+    assert(!wikiHtml.includes("@@CIT_"), `Leaked placeholder in markdown: ${wikiHtml}`);
+    assert(!katexInsideCode, `KaTeX leaked into code block/span: ${wikiHtml}`);
+    assert(codeTextAll.includes("sed 's/\\(foo\\)/bar/' file.txt"), `Code block missing sed content: ${wikiHtml}`);
+    assert(codeTextAll.includes("inline $x+1$ span"), `Inline code span missing or KaTeX corrupted: ${wikiHtml}`);
+    assert(codeTextAll.includes("const z = $a + b$;"), `Indented code block corrupted by KaTeX: ${wikiHtml}`);
+    assert(wikiHtml.includes("<mstyle"), `Expected <mstyle> preserved in KaTeX MathML: ${wikiHtml}`);
+
+    // 2. openConversationInNewTab respects inheritContext: false
+    const curActive = state.tabs.find((t) => t.id === state.activeTabId);
+    curActive.agentEnabled = true;
+    curActive.webSearchEnabled = true;
+    const importedTab = panesMod.openConversationInNewTab(
+      { id: "conv_imp_iso", title: "Imported", agent_mode: "manual", workspace_dir: "" },
+      curActive,
+      { inheritContext: false }
+    );
+    assert(importedTab && !importedTab.agentEnabled && !importedTab.webSearchEnabled, "Imported tab must not inherit agentEnabled/webSearchEnabled");
+
+    // 3. populatePaneContent preserves accept-edits agent_mode across reload
+    importedTab.conversationId = "conv_accept_edits_test";
+    importedTab.agentMode = "manual";
+    panesMod.renderActivePanes();
+    await wait(40);
+    assert(importedTab.agentMode === "accept-edits", `Expected accept-edits preserved on load, got ${importedTab.agentMode}`);
+
+    // 4. Late start event for recentlyDeletedConvIds is ignored without locking isStreaming
+    importedTab.conversationId = null;
+    importedTab.isStreaming = false;
+    importedTab.activeStreamId = null;
+    state.recentlyDeletedConvIds.add("conv_deleted_late");
+    window.ChatInt.onStreamEvent({
+      type: "start",
+      tab_id: importedTab.id,
+      conversation_id: "conv_deleted_late",
+      stream_id: "s_late_deleted",
+      provider_id: "openai",
+      model_id: "gpt-5",
+    });
+    assert(!importedTab.isStreaming && !importedTab.conversationId, "Late start for deleted conv must be ignored");
+
+    // 5. Clear Key -> type draft -> erase -> Save keeps clear_api_key: true
+    state.providers[0].has_api_key = true;
+    settingsMod.openSettingsModal();
+    document.getElementById("master-tab-providers").click();
+    await wait(15);
+    const clearBtn = document.getElementById("clear-api-key-btn");
+    assert(clearBtn, "Expected Clear Key button");
+    clearBtn.click();
+    await wait(15);
+    const keyInp = document.getElementById("prov-api-key-input");
+    keyInp.value = "sk-draft";
+    settingsMod.saveActiveProviderInputs();
+    keyInp.value = "";
+    settingsMod.saveActiveProviderInputs();
+    window.__stage2SavedProviders = null;
+    document.getElementById("save-settings-btn").click();
+    await wait(40);
+    assert(
+      Array.isArray(window.__stage2SavedProviders) && window.__stage2SavedProviders[0].clear_api_key === true,
+      `Expected clear_api_key=true after Clear Key + draft erase, got ${JSON.stringify(window.__stage2SavedProviders && window.__stage2SavedProviders[0])}`
+    );
+
+    // 6. 0 accessible providers clears stale tab.providerId and tab.modelId
+    state.providers.forEach((p) => { p.is_accessible = false; p.is_enabled = false; });
+    importedTab.providerId = "openai";
+    importedTab.modelId = "gpt-5";
+    panesMod.syncAllPaneModelDropdowns();
+    assert(!importedTab.providerId && !importedTab.modelId, "Expected stale providerId/modelId cleared when 0 providers accessible");
   });
 
   await fetch("/__report", {
@@ -1508,7 +1911,7 @@ run().catch(async (err) => {
         if "boot_error" in received_payload:
             self.fail(f"Stage 2 UI test runner boot error:\n{received_payload['boot_error']}")
         results = received_payload.get("results", [])
-        self.assertEqual(len(results), 4, f"Expected 4 Stage 2 UI tests, got {results}")
+        self.assertEqual(len(results), 7, f"Expected 7 Stage 2 UI tests, got {results}")
         failures = [r for r in results if not r.get("ok")]
         if failures:
             self.fail("\n\n".join(f"[{f['name']}]\n{f.get('error')}" for f in failures))
