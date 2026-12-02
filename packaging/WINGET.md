@@ -52,17 +52,13 @@ This builds:
 - Prints SHA-256 hashes for all artifacts.
 
 ### Step 2: Publish GitHub Release
-> [!NOTE]
-> `v0.5.3` is currently the local development version (not yet published as a GitHub Release). Use the template below once `v0.5.3` is tagged and released on GitHub.
-
-1. Create a release tag on GitHub (e.g. `v0.5.3`).
-2. Upload `ChatInt-Setup-x64.exe` and `ChatInt-Portable-v0.5.3.zip` as release assets.
-3. Publish the release.
+1. Push the release tag to GitHub (e.g. `v0.6.0`) so GitHub Actions builds and publishes the release assets (`ChatInt-Setup-x64.exe`, `ChatInt-Portable-v0.6.0.zip`, and `ChatInt.exe`).
+2. Verify all three release assets are attached to the published release.
 
 ### Step 3: Submit to WinGet using `wingetcreate`
 Use Microsoft's official `wingetcreate` tool:
 ```powershell
-wingetcreate new https://github.com/RishavSinha-2/ChatINT/releases/download/v0.5.3/ChatInt-Setup-x64.exe
+wingetcreate new https://github.com/RishavSinha-2/ChatINT/releases/download/v0.6.0/ChatInt-Setup-x64.exe
 ```
 `wingetcreate` will:
 1. Download the installer and compute the SHA-256 hash automatically.
@@ -80,7 +76,7 @@ For manual PR submission, create the manifests under:
 ### Manifest 1: `RishavSinha.ChatInt.version.yaml`
 ```yaml
 PackageIdentifier: RishavSinha.ChatInt
-PackageVersion: 0.5.3
+PackageVersion: 0.6.0
 DefaultLocale: en-US
 ManifestType: version
 ManifestVersion: 1.6.0
@@ -89,7 +85,7 @@ ManifestVersion: 1.6.0
 ### Manifest 2: `RishavSinha.ChatInt.installer.yaml`
 ```yaml
 PackageIdentifier: RishavSinha.ChatInt
-PackageVersion: 0.5.3
+PackageVersion: 0.6.0
 InstallerLocale: en-US
 InstallerType: inno
 Scope: user
@@ -101,10 +97,10 @@ InstallerSwitches:
   Silent: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
   SilentWithProgress: /SILENT /SUPPRESSMSGBOXES /NORESTART
 UpgradeBehavior: install
-ReleaseDate: 2026-11-27
+ReleaseDate: 2026-12-02
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/RishavSinha-2/ChatINT/releases/download/v0.5.3/ChatInt-Setup-x64.exe
+    InstallerUrl: https://github.com/RishavSinha-2/ChatINT/releases/download/v0.6.0/ChatInt-Setup-x64.exe
     InstallerSha256: <SHA256_FROM_BUILD_RELEASE_PY>
 ManifestType: installer
 ManifestVersion: 1.6.0
@@ -113,7 +109,7 @@ ManifestVersion: 1.6.0
 ### Manifest 3: `RishavSinha.ChatInt.locale.en-US.yaml`
 ```yaml
 PackageIdentifier: RishavSinha.ChatInt
-PackageVersion: 0.5.3
+PackageVersion: 0.6.0
 PackageLocale: en-US
 Publisher: Rishav Sinha
 PublisherUrl: https://github.com/RishavSinha-2/ChatINT

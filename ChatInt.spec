@@ -15,8 +15,8 @@ def _load_project_metadata() -> tuple[str, tuple[int, int, int, int], str, str]:
         with pyproject_path.open("rb") as fh:
             project = tomllib.load(fh).get("project", {})
 
-    raw_version = os.environ.get("CHATINT_VERSION", "").strip() or str(project.get("version", "0.5.3")).strip()
-    clean_version = raw_version.lstrip("vV")
+    raw_version = os.environ.get("CHATINT_VERSION", "").strip() or str(project.get("version", "0.6.0")).strip()
+    clean_version = raw_version[1:] if raw_version.startswith(("v", "V")) else raw_version
     nums = [int(x) for x in re.findall(r"\d+", clean_version)[:4]]
     while len(nums) < 4:
         nums.append(0)
@@ -87,8 +87,6 @@ datas = [('src/chatint/ui', 'chatint/ui')]
 
 spec_dir = Path(globals().get("SPECPATH", ".")).resolve()
 default_db_file = spec_dir / "build" / "default_data" / "chatint.db"
-if not default_db_file.is_file():
-    default_db_file = spec_dir / "data" / "chatint.db"
 if default_db_file.is_file():
     datas.append((str(default_db_file), 'chatint/default_data'))
 
@@ -110,9 +108,11 @@ hiddenimports = [
     'chatint.providers.anthropic_adapter',
     'chatint.providers.gemini_adapter',
     'chatint.services',
+    'chatint.services.agents_md',
     'chatint.services.import_export',
     'chatint.services.stream_coordinator',
     'chatint.tools',
+    'chatint.tools.command_tools',
     'chatint.tools.registry',
     'chatint.tools.web_tools',
     'chatint.tools.workspace_tools',

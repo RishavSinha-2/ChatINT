@@ -16,9 +16,13 @@ wheels/
 .env
 
 # Application data - track default baseline database, ignore logs & runtime artifacts
+data/AGENTS.md
+data/AGENTS.override.md
+data/conversations/
 data/logs/
 data/*.bak
 data/*.corrupted*
 data/*-wal
 data/*-shm
 issues.md
+.agents/codemap/
