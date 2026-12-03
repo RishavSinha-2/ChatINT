@@ -1,157 +1,230 @@
-# ChatInt 🚀
+<p align="center">
+  <img src="src/chatint/ui/assets/logo.png" width="104" alt="ChatInt logo">
+</p>
 
-A minimalist, multi-tab, multi-provider desktop chat interface built with **Python**, **pywebview** (Windows Edge WebView2), and native SDKs for **OpenAI**, **Anthropic**, and **Google Gemini**.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/wordmark-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/wordmark-light.svg">
+    <img src="docs/assets/wordmark-light.svg" width="200" alt="ChatInt">
+  </picture>
+</p>
+
+<p align="center">
+  <strong>A minimalist, split-pane desktop AI chat &amp; workspace agent for Windows.</strong><br>
+  Native Python + WebView2 &middot; Up to 5 side-by-side panes &middot; OpenAI, Anthropic, Gemini &amp; local Ollama &middot; Zero Electron bloat.
+</p>
+
+<p align="center">
+  <a href="https://github.com/RishavSinha-2/ChatINT/releases/latest"><img src="https://img.shields.io/github/v/release/RishavSinha-2/ChatINT?style=for-the-badge&label=Download&color=1a73e8" alt="Latest release"></a>
+  <a href="https://github.com/RishavSinha-2/ChatINT/stargazers"><img src="https://img.shields.io/github/stars/RishavSinha-2/ChatINT?style=for-the-badge&label=Stars&color=1e1f20" alt="GitHub stars"></a>
+  <a href="https://github.com/RishavSinha-2/ChatINT/releases"><img src="https://img.shields.io/github/downloads/RishavSinha-2/ChatINT/total?style=for-the-badge&label=Downloads&color=1e1f20" alt="Total downloads"></a>
+  <img src="https://img.shields.io/badge/Windows-10%20%2F%2011-1a73e8?style=for-the-badge" alt="Windows 10 and 11">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-1e1f20?style=for-the-badge" alt="MIT License"></a>
+</p>
+
+<p align="center">
+  <a href="#install-in-10-seconds">Install</a> &middot;
+  <a href="#why-chatint">Why ChatInt</a> &middot;
+  <a href="#workspace-agent-mode">Agent Mode</a> &middot;
+  <a href="#keyboard-shortcuts">Shortcuts</a> &middot;
+  <a href="#privacy--local-first">Privacy</a> &middot;
+  <a href="#architecture--development">Architecture</a>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-light.png">
+    <img src="docs/assets/hero-dark.png" alt="ChatInt split-pane interface comparing claude-sonnet-5-5 and gemini-4-neon side-by-side with KaTeX math, syntax-highlighted Python, Thinking accordions, and per-model token cost metrics" width="100%">
+  </picture>
+</p>
+
+<p align="center">
+  <sub>Compare providers side-by-side with native Thinking accordions, offline KaTeX math, syntax-highlighted code, and live token/cache/cost tracking. Automatically adapts to dark and light themes.</sub>
+</p>
 
 ---
 
-## ✨ Features
+## Install in 10 Seconds
 
-- **Native Desktop Application**: Standalone native window powered entirely by Python via `uv` (no Node.js or npm required).
-- **Multi-Tab Workspace with Up to 5 Side-by-Side Split Panes**:
-  - Open unlimited conversation tabs (`Ctrl+T` to open a tab, `Ctrl+W` to close).
-  - Side-by-side **Split View (`Ctrl+\`)**: Open up to **5 tabs side-by-side simultaneously** with a responsive compact layout that keeps toolbars and headers legible across 1–5 panes.
-  - **Branch Active Tab to Split Pane (`Ctrl+Shift+=`)**: Duplicate the current conversation into a new side-by-side pane to compare prompts or models.
-  - **Reorderable Split Panes**: Move and swap tab positions horizontally (`<` and `>` buttons in pane headers) at any time.
-- **Smart Conversation Persistence, Search, Import/Export & Auto-Naming**:
-  - New tabs start as clean drafts and are **not** saved to history until there is at least one full question-and-answer exchange.
-  - Once the response completes, a concise title is automatically generated from your prompt and the chat appears in the clearable left sidebar search/history list.
-  - **Import & Export**: Import conversations from `.json` or `.md` files and export any chat as Markdown or JSON (preserving token ledgers, cost breakdowns, and agent tool traces).
-  - Rename, duplicate/branch, or delete chats at any time via the sidebar or **Conversation Settings** (custom system prompt, `1–500` context message window, per-chat workspace folder override, and 3-mode agent policy).
-- **Streamlined Settings (General, Providers & Web Search)**:
-  - Three master tabs: **General**, **Providers**, and **Web Search**.
-  - Under **General**: theme/appearance toggles, workspace path defaults, the Global **`AGENTS.md`** instruction editor (`data/AGENTS.md`), **Storage & Quotas** presets (`No limit` or configurable per-chat / total-chats size presets), live storage usage stats, **Manage Large Chats** (one-click Export & Delete), and diagnostic log access.
-  - Under **Providers**: native SDK support for **Anthropic** (`anthropic` SDK) and **Gemini** (`google-genai` SDK) with automatic endpoint management, plus configurable endpoints for OpenAI, OpenRouter, DeepSeek, Ollama, or **`+ Add Provider`** for any OpenAI-compatible API (with custom provider display names across badges/stats and keyless support for local/loopback endpoints).
-  - Buffered Settings modal edits with explicit **Save**, write-only masked `.env` API key management, **`Fetch from Endpoint`** verification, and **`Auto add`** for up to 5 models per provider.
-  - Under **Web Search**: DuckDuckGo works out of the box with zero API key setup, plus optional Gemini-grounded Google Search fallback with web search request tracking.
-- **Dynamic Startup Verification & Model Dropdown Mirroring**:
-  - At startup, verifies configured providers and available models in the background while preserving your previously configured models and pricing.
-  - The model selection dropdown directly mirrors the configured models list.
-  - **Dynamic Thinking Selector**: The thinking dropdown automatically hides when a non-thinking model is selected and appears only for models that support reasoning.
-- **ChatGPT / Gemini Style "Thinking Process"**:
-  - Live collapsible thinking accordion displaying reasoning tokens or `<think>` tags with real-time status and animations.
-- **Web Search, Image Search & Workspace Agent Mode (`AGENTS.md`, 3 Policies & File Reversal)**:
-  - Per-tab Web Search toggle (DuckDuckGo by default or Gemini Google Search fallback) with live status pills and inline `fetch_url` public-URL reading (with SSRF and response-size protections).
-  - Per-tab **Agent Mode** toggle granting controlled access to workspace file tools (`list_dir`, `read_file`, `search_files`, `write_file`, `edit_file`, `delete_file`) and workspace-validated **`run_command`** (`powershell`/`cmd`) with a scrubbed subprocess environment (stripping `.env` and secret variables), inline expandable diff/output cards, and storage quota warning banners.
-  - **Three Approval Policies**: **Manual** (reads auto-run; file edits/deletes and `run_command` ask for approval), **Accept Edits** (reads and workspace file writes/edits/deletes auto-run; `run_command` asks for approval), and **Auto** (all allowed workspace tools auto-run). *Note: `run_command` executes in a local OS shell without a VM/container sandbox, so keep **Manual** or **Accept Edits** as your default and reserve **Auto** mode for trusted workspaces.*
-  - **Hierarchical `AGENTS.md` Instructions**: Automatically merges Global instructions (`data/AGENTS.md`), workspace-root `AGENTS.override.md` / `AGENTS.md`, and deepest-first scoped subdirectory `AGENTS.md` files for files inspected or modified during the turn.
-  - **Bottom-Up Workspace File Reversal**: Regenerating, editing, or retrying an earlier message previews affected AI `write_file`/`edit_file`/`delete_file` changes, warns on external disk conflicts, and lets you choose **Revert Files & Proceed**, **Keep Files & Proceed**, or **Cancel** (side effects from `run_command` are not tracked by file reversal).
-- **Offline Markdown, Code Highlighting & LaTeX**:
-  - Rich Markdown streaming with hardened sanitization, fence/inline-code math isolation, nested lists, tables, blockquotes, and bundled local KaTeX math fonts (`file://` offline-safe).
-  - Syntax-highlighted code blocks with language pills and one-click **Copy Code** buttons.
-- **Per-Prompt Speed, Token & Cache Analytics**:
-  - Displays per-prompt generation speed (`tok/s`) on standard responses and `Worked for Xs` duration metrics on Agent Mode replies directly alongside provider/model/token metadata.
-  - Collapsible, horizontally scrollable statistics bar at the bottom of each tab pane showing input/output tokens, cache hits/misses, estimated cost per model, and Google Search usage.
-
----
-
-## 📥 Installation
-
-### 1. One-Line PowerShell Web Installer (Fastest & Recommended)
-Install ChatInt seamlessly with zero setup and no SmartScreen warnings:
+### One-Line PowerShell Installer *(Recommended)*
 
 ```powershell
 irm https://is.gd/chatint | iex
 ```
-*(Or via direct GitHub CDN: `irm https://raw.githubusercontent.com/RishavSinha-2/ChatINT/main/install.ps1 | iex`)*
 
-This downloads the latest release, installs silently to `%LOCALAPPDATA%\Programs\ChatInt`, creates Start Menu and Desktop shortcuts, and registers standard uninstallation in Windows Settings.
+<sub>Or via direct GitHub CDN: <code>irm https://raw.githubusercontent.com/RishavSinha-2/ChatINT/main/install.ps1 | iex</code>. Installs silently to <code>%LOCALAPPDATA%\Programs\ChatInt</code> (no admin/UAC required), creates Start Menu &amp; Desktop shortcuts, and registers standard uninstall in Windows Settings.</sub>
 
----
+### Direct Downloads & Package Managers
 
-### 2. Direct Downloads (GitHub Releases)
-Grab the latest standalone release files directly from [GitHub Releases](https://github.com/RishavSinha-2/ChatINT/releases/latest):
+| Option | File / Command | Best For |
+| --- | --- | --- |
+| **Windows Installer** | [`ChatInt-Setup-x64.exe`](https://github.com/RishavSinha-2/ChatINT/releases/latest) | Standard user-level Windows install (no UAC needed) |
+| **Portable Edition** | [`ChatInt-Portable-v0.6.0.zip`](https://github.com/RishavSinha-2/ChatINT/releases/latest) | Zero-install self-contained folder (`ChatInt.exe` + local `data/`) |
+| **Standalone EXE** | [`ChatInt.exe`](https://github.com/RishavSinha-2/ChatINT/releases/latest) | Single-file executable |
+| **WinGet** | `winget install chatint` | Package manager *(community review in [PR #480977](https://github.com/microsoft/winget-pkgs/pull/480977))* |
+| **Run from Source** | `uv run chatint` | Developers with [`uv`](https://docs.astral.sh/uv/) installed |
 
-* **[ChatInt-Setup-x64.exe](https://github.com/RishavSinha-2/ChatINT/releases/latest)** — Standard Windows installer (user-level, no admin/UAC required).
-* **[ChatInt-Portable-v0.6.0.zip](https://github.com/RishavSinha-2/ChatINT/releases/latest)** — Zero-install portable edition (`ChatInt.exe` + self-contained `data/` directory).
-* **[ChatInt.exe](https://github.com/RishavSinha-2/ChatINT/releases/latest)** — Standalone single-file Windows executable.
-
----
-
-### 3. Windows Package Manager (WinGet)
-*Submission under community review in [PR #480977](https://github.com/microsoft/winget-pkgs/pull/480977):*
-
-```powershell
-winget install chatint
-```
+> [!TIP]
+> Press `Ctrl + ,` (or click the gear icon in the sidebar) after launching to add your API keys, fetch available endpoints, or connect a local Ollama server with zero API keys.
 
 ---
 
-## 🚀 Developer Quick Start
+## Why ChatInt
 
-If running directly from the source code, ensure you have [uv](https://docs.astral.sh/uv/) installed:
+- **Side-by-side split panes (`Ctrl + \`).** Open unlimited tabs and tile up to **5 conversations side-by-side** with compact responsive headers, horizontal pane reordering (`<` / `>`), and one-keystroke conversation branching (`Ctrl + Shift + =`).
+- **Native desktop, zero Electron.** Built with Python (`pywebview` + Windows Edge WebView2) and official SDKs for OpenAI, Anthropic, and Google Gemini—fast startup, low footprint, and zero Node.js runtime required.
+- **Bring every model under one roof.** Mix cloud APIs and keyless local models in the same workspace, with automatic startup verification, buffered settings edits, and `Auto add` for up to 5 models per provider.
+- **Native reasoning & thinking process.** Live collapsible Thinking accordion for reasoning tokens and `<think>` tags, with a dynamic thinking-level selector that appears only for reasoning-capable models.
+- **Offline Markdown, code & KaTeX math.** Hardened HTML sanitization, syntax-highlighted code blocks with one-click copy, nested lists, tables, and bundled offline-safe KaTeX fonts.
+- **Real token, cache & speed telemetry.** Per-prompt `tok/s` generation speed, `Worked for Xs` agent durations, and an expandable per-pane ledger tracking input/output tokens, prompt-cache hit rates, estimated USD cost, and web-search usage.
+- **Clean draft hygiene & portable history.** Draft tabs stay out of your sidebar until the first completed Q&A (then auto-name themselves), and any conversation exports or imports cleanly as `.md` or `.json`.
 
-### 1. Run ChatInt
-```bash
-uv run chatint
-```
-or:
-```bash
-uv run python -m chatint
-```
+### Supported Providers
 
-### 2. Configure Providers & API Keys
-Press `Ctrl+,` or click the **Settings** gear icon in the sidebar to enter your API keys, fetch endpoints, and configure models.
+| Provider | Integration | Notes |
+| --- | --- | --- |
+| **OpenAI** | Native `openai` SDK | Reasoning effort control, custom endpoints supported |
+| **Anthropic** | Native `anthropic` SDK | Automatic endpoint management, prompt-cache accounting |
+| **Google Gemini** | Native `google-genai` SDK | Thinking levels + optional Gemini-grounded Google Search |
+| **OpenRouter / DeepSeek** | OpenAI-compatible SDK | Configurable endpoints, `<think>` tag parsing |
+| **Ollama / Local Loopback** | OpenAI-compatible SDK | Works keyless out of the box on loopback endpoints |
+| **Custom Providers (`+ Add Provider`)** | Any OpenAI-compatible API | Custom display names across badges, dropdowns & ledgers |
 
 ---
 
-## ⌨️ Keyboard Shortcuts
+## Workspace Agent Mode
+
+Turn any tab into a controlled coding and file assistant—complete with workspace file tools (`list_dir`, `read_file`, `search_files`, `write_file`, `edit_file`, `delete_file`), workspace-validated `run_command` (with secret-scrubbed subprocess environment), and live inline diffs.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/agent-mode-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/agent-mode-light.png">
+    <img src="docs/assets/agent-mode-dark.png" alt="ChatInt Workspace Agent Mode displaying tool execution timeline and inline unified diff approval card" width="100%">
+  </picture>
+</p>
+
+### Three Safety Policies
+
+| Policy | Reads (`list`, `read`, `search`) | File Writes / Edits / Deletes | Shell (`run_command`) |
+| --- | --- | --- | --- |
+| **Manual** *(Default)* | Auto-run | Asks approval with inline diff | Asks approval |
+| **Accept Edits** | Auto-run | Auto-run | Asks approval |
+| **Auto** | Auto-run | Auto-run | Auto-run |
+
+- **Bottom-Up File Reversal:** Editing, retrying, or regenerating an earlier message previews every AI `write_file` / `edit_file` / `delete_file` mutation since that point, flags external disk conflicts, and lets you **Revert Files & Proceed**, **Keep Files & Proceed**, or **Cancel**.
+- **Hierarchical `AGENTS.md`:** Automatically merges Global instructions (`data/AGENTS.md`), workspace-root `AGENTS.override.md` / `AGENTS.md`, and deepest-first scoped subdirectory `AGENTS.md` files for paths touched during the turn.
+- **Built-in Web Search & URL Reading:** Per-tab Web Search toggle works out of the box via DuckDuckGo (zero API key setup) with optional Gemini-grounded Google Search fallback, image search, and SSRF-guarded `fetch_url`.
+
+> [!NOTE]
+> `run_command` executes in a local Windows shell (`powershell` / `cmd`) without a VM or container sandbox, and command side effects are not tracked by file reversal. Keep **Manual** or **Accept Edits** as your default and reserve **Auto** mode for trusted workspaces.
+
+---
+
+## Keyboard Shortcuts
 
 | Shortcut | Action |
-|---|---|
+| --- | --- |
 | `Enter` | Send message |
-| `Shift + Enter` | New line in message |
+| `Shift + Enter` | New line in composer |
 | `Ctrl + T` | Open new tab |
 | `Ctrl + W` | Close active tab |
 | `Ctrl + \` | Add side-by-side split pane (up to 5) |
 | `Ctrl + Shift + =` | Branch active tab into a split pane |
 | `Ctrl + ,` | Open Settings |
-| `Escape` | Close any open modal or cancel inline message edit |
+| `Escape` | Close active modal or cancel inline message edit |
 
 ---
 
-## 📦 Building from Source
+## Privacy & Local-First
 
-To compile the standalone `.exe`, package the portable `.zip`, and (if Inno Setup 6 is installed) build the Windows installer locally:
+- **Zero telemetry:** ChatInt has no analytics, accounts, or cloud sync—your prompts go directly from your machine to the provider endpoint you configure.
+- **DPAPI-encrypted secrets:** Provider API keys are encrypted at rest with Windows DPAPI in `.env`, never stored in SQLite, and automatically scrubbed from diagnostic logs and agent subprocess environments.
+- **Isolated local databases:** Every conversation lives in its own SQLite database under `data/conversations/`, so deleting a chat reclaims disk space immediately.
+
+---
+
+## Architecture & Development
+
+For a full system diagram, module map, and security boundary overview, see **[ARCHITECTURE.md](ARCHITECTURE.md)**. Looking to contribute? Read **[CONTRIBUTING.md](CONTRIBUTING.md)**.
+
+<details>
+<summary><strong>Data, Storage Quotas &amp; Self-Healing Architecture</strong></summary>
+
+<br>
+
+ChatInt uses a hybrid two-tier SQLite storage architecture with deterministic path resolution, a sealed `pywebview` RPC bridge (origin-guarded), and automatic self-healing:
+
+- **Two-Tier SQLite Layout (`chatint.db` + `conversations/<conv_id>.db`):**
+  - **Global index (`data/chatint.db`):** Stores configured providers, conversation metadata/counts/sizes, open tab sessions, app settings (including storage quotas), and search usage counters.
+  - **Per-conversation databases (`data/conversations/<conv_id>.db`, schema v2):** Isolates `conv_meta`, `messages` (including tool traces), `token_ledger`, and `file_undo_ops` (compressed pre-mutation snapshots for workspace file reversal) with incremental auto-vacuum.
+- **Installed Mode (`%LOCALAPPDATA%\Programs\ChatInt`):**
+  - Data and global agent rules persist across updates under `%APPDATA%\ChatInt\data\` (`chatint.db`, `conversations/`, `AGENTS.md`).
+  - API keys live encrypted at rest via Windows DPAPI in `%APPDATA%\ChatInt\.env`.
+- **Portable Mode:**
+  - Completely self-contained alongside `ChatInt.exe` in `<exe_dir>\data\chatint.db`, `<exe_dir>\data\conversations\`, `<exe_dir>\data\AGENTS.md`, and `<exe_dir>\.env`.
+- **Self-Healing Migrations & Storage Quotas:**
+  - Automatically checks SQLite integrity and runs sequential schema migrations (`v0`–`v5` → `v6`) with pre-migration `.bak` snapshots, seamlessly migrating legacy monolithic databases into per-conversation `.db` files on first launch.
+  - If corruption is detected in `chatint.db` or a single conversation DB, ChatInt quarantines only the affected file (`.corrupted.<timestamp>`), restores from an intact `.bak` backup if available, or recovers cleanly without affecting sibling chats.
+  - Configurable **Storage & Quotas** presets (`No limit` or per-chat / total size caps) display per-pane warnings at 85% / 100% capacity with one-click **Manage Large Chats** (Export & Delete) in **Settings → General**.
+- **Diagnostic Logs:**
+  - Rotating, secret-scrubbed logs live at `data/logs/chatint.log` (accessible via **Settings → General → Open Logs Folder**).
+
+</details>
+
+<details>
+<summary><strong>Building from Source &amp; Running Tests</strong></summary>
+
+<br>
+
+### Run from Source
+Requires [`uv`](https://docs.astral.sh/uv/) (Python 3.14):
+
+```bash
+uv run chatint
+# or
+uv run python -m chatint
+```
+
+### Build Windows Release Artifacts
+Compiles the standalone `.exe`, portable `.zip`, and (when Inno Setup 6 is installed) the Windows installer:
 
 ```powershell
 uv run python packaging/build_release.py
 ```
 
-Pass `--require-installer` (or set `CHATINT_REQUIRE_INSTALLER=1`) to require Inno Setup (`ISCC.exe`). The script prepares a clean baseline database (preserving curated builtin models, pricing, and defaults while stripping any local chats, tab sessions, search counters, custom providers, and API keys), outputs the executable, portable archive, and installer into the local build output folder, and prints SHA-256 checksums for all artifacts.
+Pass `--require-installer` (or set `CHATINT_REQUIRE_INSTALLER=1`) to require Inno Setup (`ISCC.exe`). The build script prepares a clean baseline database (preserving curated built-in models, pricing, and defaults while stripping local chats, tab sessions, search counters, custom providers, and API keys) and outputs SHA-256 checksums for all artifacts.
 
----
-
-## 🗂️ Data & Storage Architecture
-
-ChatInt uses a hybrid two-tier SQLite storage architecture with deterministic path resolution, a sealed `pywebview` RPC bridge, and automatic self-healing:
-
-* **Two-Tier SQLite Layout (`chatint.db` + `conversations/<conv_id>.db`)**:
-  - **Global index (`data/chatint.db`)**: Stores configured providers, conversation metadata/counts/sizes, open tab sessions, app settings (including storage quotas), and Google Search usage counters.
-  - **Per-conversation databases (`data/conversations/<conv_id>.db`, schema v2)**: Each conversation is isolated in its own SQLite database storing `conv_meta`, `messages` (including tool traces), `token_ledger`, and `file_undo_ops` (compressed pre-mutation snapshots for workspace file reversal) with incremental auto-vacuum so individual large chats stay fast and deleting a chat reclaims disk space immediately.
-* **Installed Mode (`%LOCALAPPDATA%\Programs\ChatInt`)**:
-  - Chat index, per-conversation databases, and global agent rules persist across updates under **`%APPDATA%\ChatInt\data\`** (`chatint.db`, `conversations/`, and `AGENTS.md`).
-  - Provider API keys are encrypted at rest using Windows DPAPI in **`%APPDATA%\ChatInt\.env`**.
-* **Portable Mode (Custom folder or alongside `data/`)**:
-  - Completely self-contained next to `ChatInt.exe` in **`<exe_dir>\data\chatint.db`**, **`<exe_dir>\data\conversations\`**, **`<exe_dir>\data\AGENTS.md`**, and **`<exe_dir>\.env`**.
-* **Database Self-Healing, Backwards Compatibility & Storage Quotas**:
-  - Automatically checks SQLite integrity and runs sequential schema migrations (`v0`–`v5` → `v6`) with pre-migration `.bak` snapshots, seamlessly migrating older monolithic `chatint.db` databases into per-conversation `.db` files on first launch.
-  - If corruption is detected in either `chatint.db` or a single conversation database, ChatInt quarantines only the affected file (`.corrupted.<timestamp>`), restores from an intact `.bak` backup if available, or cleanly recovers without affecting sibling chats.
-  - Configurable **Storage & Quotas** presets (`No limit` or size presets per chat / across all chats) show per-pane warnings at 85% / 100% capacity and let you inspect, export, or delete large chats from **Settings → General**.
-* **Diagnostic Logs**:
-  - Rotating logs with automatic secret scrubbing are stored in `data/logs/chatint.log` (accessible directly via **Settings → General → Open Logs Folder**).
-
----
-
-## 🧪 Running Tests
-
-Run the automated backend, frontend, path resolution, and self-healing test suites with `uv`:
+### Run Automated Test Suite
 
 ```bash
 uv run python -m unittest discover -s tests -v
 ```
 
-After building a local executable with `packaging/build_release.py`, you can also run the live GUI smoke test (ensure no live `ChatInt` window is open first):
+After building a local executable, you can also run the live GUI smoke test (ensure no live `ChatInt` window is open first):
 
-```bash
+```powershell
 CHATINT_RUN_EXE_SMOKE=1 uv run python -m unittest tests/test_dist_exe.py -v
 ```
+
+</details>
+
+---
+
+## Star History
+
+<a href="https://star-history.com/#RishavSinha-2/ChatINT&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=RishavSinha-2/ChatINT&amp;type=Date&amp;theme=dark">
+    <img alt="ChatInt star history chart" src="https://api.star-history.com/svg?repos=RishavSinha-2/ChatINT&amp;type=Date" width="100%">
+  </picture>
+</a>
+
+<p align="center">
+  If ChatInt improves your daily AI workflow, consider giving the repo a &#11088; &middot;
+  <a href="ARCHITECTURE.md">Architecture</a> &middot;
+  <a href="CONTRIBUTING.md">Contributing</a> &middot;
+  Released under the <a href="LICENSE">MIT License</a>.
+</p>

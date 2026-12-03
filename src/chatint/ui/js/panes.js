@@ -1872,15 +1872,12 @@ export async function populatePaneContent(pane, tab) {
 
   const renderWelcomePlaceholder = () => {
     messagesContainer.innerHTML = `
-      <div class="welcome-placeholder" style="display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100%; color: var(--text-muted); gap: 12px; margin-top: 50px;">
-        <div style="width: 44px; height: 44px; border-radius: 50%; background: var(--bg-tertiary); display: flex; align-items: center; justify-content: center;">
-          <i data-lucide="sparkles" style="width: 22px; height: 22px; color: var(--accent-color);"></i>
-        </div>
-        <div style="font-size: 15px; font-weight: 600; color: var(--text-primary);">Start a new conversation</div>
-        <div style="font-size: 12.5px; max-width: 320px; text-align: center;">Ask any question. The conversation will be automatically named and saved once generation begins.</div>
+      <div class="welcome-placeholder">
+        <img src="assets/logo.png" alt="ChatInt" class="welcome-logo" width="52" height="52">
+        <div class="welcome-title"><span class="brand-chat">Chat</span><span class="brand-int">Int</span></div>
+        <div class="welcome-subtitle">Start a new conversation — automatically named and saved once generation begins.</div>
       </div>
     `;
-    renderIcons(messagesContainer);
     renderTokenStats(pane, tab.id, null);
   };
 
