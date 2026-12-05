@@ -99,6 +99,7 @@ hiddenimports = [
     'chatint.storage.conversations_repo',
     'chatint.storage.dpapi',
     'chatint.storage.ledger_repo',
+    'chatint.storage.media_store',
     'chatint.storage.providers_repo',
     'chatint.storage.secrets',
     'chatint.storage.settings_repo',

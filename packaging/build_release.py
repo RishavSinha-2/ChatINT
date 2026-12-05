@@ -133,6 +133,7 @@ def prepare_clean_default_db() -> Path | None:
                     ("global_system_prompt", "You are a helpful, brilliant, and precise assistant."),
                     ("max_chat_size_mb", "50"),
                     ("max_total_chats_size_mb", "2048"),
+                    ("max_chat_assets_size_mb", "100"),
                 ]
                 if not cur_def_prov or cur_def_prov not in builtin_ids:
                     reset_pairs.extend([
@@ -178,6 +179,7 @@ def prepare_clean_default_db() -> Path | None:
             if leftover.exists():
                 leftover.unlink()
         shutil.rmtree(clean_dir / "conversations", ignore_errors=True)
+        shutil.rmtree(clean_dir / "assets", ignore_errors=True)
 
     print(f" -> Prepared clean baseline template database: {clean_db} ({clean_db.stat().st_size / 1024:.1f} KB)")
     return clean_db

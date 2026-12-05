@@ -27,7 +27,7 @@ from chatint.storage.secrets import (
 
 _logger = get_logger("chatint.storage.connection")
 SCHEMA_VERSION = 6
-CONV_SCHEMA_VERSION = 2
+CONV_SCHEMA_VERSION = 3
 _VALID_CONV_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 _conv_locks_guard = threading.Lock()
 _conv_locks: Dict[str, threading.RLock] = {}
@@ -443,6 +443,7 @@ def _create_conv_schema(cursor: sqlite3.Cursor) -> None:
         duration_ms INTEGER NOT NULL DEFAULT 0,
         worked_ms INTEGER NOT NULL DEFAULT 0,
         tool_trace_json TEXT NOT NULL DEFAULT '[]',
+        media_json TEXT NOT NULL DEFAULT '[]',
         created_at REAL NOT NULL
     )
     """)
@@ -559,6 +560,9 @@ def _run_conv_db_init(conv_id: str, meta: Optional[Dict[str, Any]] = None, db_pa
         has_all = _REQUIRED_CONV_TABLES.issubset(existing_tables)
         if cur_ver < CONV_SCHEMA_VERSION or not has_all:
             _create_conv_schema(cursor)
+            msg_cols = {r["name"] for r in cursor.execute("PRAGMA table_info(messages)").fetchall()}
+            if "media_json" not in msg_cols:
+                cursor.execute("ALTER TABLE messages ADD COLUMN media_json TEXT NOT NULL DEFAULT '[]'")
             cursor.execute(f"PRAGMA user_version = {int(CONV_SCHEMA_VERSION)}")
 
         if meta:
@@ -583,6 +587,7 @@ def _sync_recovered_conv_index(conv_id: str, conv_db_path: Path, db_path: Option
                            LENGTH(TRIM(content)) > 0
                            OR LENGTH(TRIM(thinking_content)) > 0
                            OR (LENGTH(TRIM(tool_trace_json)) > 2 AND TRIM(tool_trace_json) != '[]')
+                           OR (LENGTH(TRIM(media_json)) > 2 AND TRIM(media_json) != '[]')
                        ) THEN 1 ELSE 0 END), 0) as asst_cnt
                 FROM messages
                 WHERE conversation_id = ?
@@ -634,6 +639,7 @@ def _is_corruption_error(exc: BaseException) -> bool:
             "database disk image is malformed",
             "file is not a database",
             "file is encrypted or is not a database",
+            "failed quick_check",
             "malformed",
         )
     )
@@ -678,7 +684,9 @@ def open_conv_db(conv_id: str, meta: Optional[Dict[str, Any]] = None):
             r[0]
             for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         }
-        if not _REQUIRED_CONV_TABLES.issubset(tables):
+        ver_row = conn.execute("PRAGMA user_version").fetchone()
+        cur_ver = int(ver_row[0]) if ver_row else 0
+        if cur_ver < CONV_SCHEMA_VERSION or not _REQUIRED_CONV_TABLES.issubset(tables):
             needs_recovery = True
     except sqlite3.DatabaseError as exc:
         if not _is_corruption_error(exc):
@@ -1212,6 +1220,7 @@ def _run_db_init(db_path: Path) -> None:
                 ("default_agent_mode", "manual"),
                 ("max_chat_size_mb", "50"),
                 ("max_total_chats_size_mb", "2048"),
+                ("max_chat_assets_size_mb", "100"),
             ],
         )
 

@@ -28,6 +28,7 @@ ALLOWED_APP_SETTING_KEYS = {
     "default_agent_mode",
     "max_chat_size_mb",
     "max_total_chats_size_mb",
+    "max_chat_assets_size_mb",
 }
 MAX_SETTING_VALUE_CHARS = 65_536
 _BYTES_PER_MB = Decimal(1_048_576)
@@ -113,7 +114,7 @@ def save_app_settings(settings: Dict[str, Any]) -> None:
             val = "true" if val.strip().lower() in ("1", "true", "yes", "on") else "false"
         elif k == "default_agent_mode":
             val = normalize_agent_mode(val)
-        elif k in ("max_chat_size_mb", "max_total_chats_size_mb"):
+        elif k in ("max_chat_size_mb", "max_total_chats_size_mb", "max_chat_assets_size_mb"):
             val = normalize_storage_limit_mb(val, setting_name=k)
         elif k in ("default_provider", "default_model", "default_workspace_dir"):
             val = val.strip()

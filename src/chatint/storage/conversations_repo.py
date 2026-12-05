@@ -29,6 +29,11 @@ from chatint.storage.connection import (
     validate_conv_id,
 )
 from chatint.storage.ledger_repo import get_token_stats
+from chatint.storage.media_store import (
+    copy_conv_assets,
+    delete_conv_assets,
+    delete_media_assets,
+)
 from chatint.storage.settings_repo import get_app_settings, mb_setting_to_bytes, normalize_storage_limit_mb
 
 _logger = get_logger("chatint.storage.conversations_repo")
@@ -57,6 +62,7 @@ _ALLOWED_MSG_COLUMNS = {
     "duration_ms",
     "worked_ms",
     "tool_trace_json",
+    "media_json",
 }
 
 
@@ -70,6 +76,38 @@ def _parse_tool_trace(raw_json: Any) -> List[Dict[str, Any]]:
         return [item for item in parsed if isinstance(item, dict)] if isinstance(parsed, list) else []
     except Exception:
         return []
+
+
+def _parse_media_list(raw_json: Any) -> List[Dict[str, Any]]:
+    items: List[Any] = []
+    if isinstance(raw_json, list):
+        items = raw_json
+    elif raw_json:
+        try:
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, list):
+                items = parsed
+        except Exception:
+            return []
+    cleaned: List[Dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        filename = str(item.get("filename") or "").strip()
+        if not filename:
+            continue
+        kind = str(item.get("kind") or "file").strip().lower()
+        if kind not in ("image", "audio", "video", "file"):
+            kind = "file"
+        cleaned.append({
+            "id": str(item.get("id") or filename.rsplit(".", 1)[0]).strip(),
+            "filename": filename,
+            "mime_type": str(item.get("mime_type") or "application/octet-stream").strip(),
+            "kind": kind,
+            "size_bytes": _safe_ledger_int(item.get("size_bytes")),
+            "label": str(item.get("label") or "").strip()[:120],
+        })
+    return cleaned
 
 
 def _conv_meta_from_row(conv_row: Any) -> Dict[str, Any]:
@@ -96,6 +134,7 @@ def _count_messages_in_cursor(cursor: sqlite3.Cursor, conv_id: str) -> tuple[int
                    LENGTH(TRIM(content)) > 0
                    OR LENGTH(TRIM(thinking_content)) > 0
                    OR (LENGTH(TRIM(tool_trace_json)) > 2 AND TRIM(tool_trace_json) != '[]')
+                   OR (LENGTH(TRIM(media_json)) > 2 AND TRIM(media_json) != '[]')
                ) THEN 1 ELSE 0 END), 0) as asst_cnt
         FROM messages
         WHERE conversation_id = ?
@@ -386,6 +425,7 @@ def get_conversation(conv_id: str, *, include_token_stats: bool = True) -> Optio
             "duration_ms": m["duration_ms"],
             "worked_ms": m["worked_ms"] if "worked_ms" in m.keys() else 0,
             "tool_trace": _parse_tool_trace(m["tool_trace_json"] if "tool_trace_json" in m.keys() else "[]"),
+            "media": _parse_media_list(m["media_json"] if "media_json" in m.keys() else "[]"),
             "created_at": m["created_at"],
         }
         for m in msg_rows
@@ -515,17 +555,21 @@ def duplicate_conversation(conv_id: str) -> Optional[Dict[str, Any]]:
                     ccur = cconn.cursor()
                     dup_msgs = conv.get("messages", [])
                     total_dup = len(dup_msgs)
+                    dup_asset_files: List[str] = []
                     for idx, m in enumerate(dup_msgs):
                         new_msg_id = str(uuid.uuid4())
                         msg_time = now - ((total_dup - 1 - idx) * 0.001)
                         trace_json = json.dumps(_parse_tool_trace(m.get("tool_trace")))
+                        clean_media = _parse_media_list(m.get("media"))
+                        dup_asset_files.extend(item["filename"] for item in clean_media)
+                        media_json = json.dumps(clean_media)
                         ccur.execute(
                             """
                             INSERT INTO messages (
                                 id, conversation_id, role, content, thinking_content,
                                 provider_id, provider_name, model_id, thinking_level,
-                                prompt_tokens, completion_tokens, cached_tokens, duration_ms, worked_ms, tool_trace_json, created_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, ?, ?)
+                                prompt_tokens, completion_tokens, cached_tokens, duration_ms, worked_ms, tool_trace_json, media_json, created_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, ?, ?, ?)
                             """,
                             (
                                 new_msg_id,
@@ -538,11 +582,15 @@ def duplicate_conversation(conv_id: str) -> Optional[Dict[str, Any]]:
                                 m.get("model_id", ""),
                                 m.get("thinking_level", "none"),
                                 trace_json,
+                                media_json,
                                 msg_time,
                             ),
                         )
                     msg_cnt, asst_cnt = _count_messages_in_cursor(ccur, new_conv_id)
                     cconn.commit()
+
+                if dup_asset_files:
+                    copy_conv_assets(conv_id, new_conv_id, dup_asset_files)
 
                 size_bytes = get_conv_db_size_bytes(new_conv_id)
                 cursor.execute(
@@ -572,6 +620,7 @@ def duplicate_conversation(conv_id: str) -> Optional[Dict[str, Any]]:
                 conn.commit()
             except Exception:
                 unlink_conv_db_files(new_conv_id)
+                delete_conv_assets(new_conv_id)
                 raise
     return get_conversation(new_conv_id)
 
@@ -733,12 +782,18 @@ def import_conversation_data(
     now = time.time()
     conv_created = (
         float(created_at)
-        if isinstance(created_at, (int, float)) and type(created_at) is not bool and created_at > 0
+        if isinstance(created_at, (int, float))
+        and type(created_at) is not bool
+        and math.isfinite(float(created_at))
+        and created_at > 0
         else now
     )
     conv_updated = (
         float(updated_at)
-        if isinstance(updated_at, (int, float)) and type(updated_at) is not bool and updated_at > 0
+        if isinstance(updated_at, (int, float))
+        and type(updated_at) is not bool
+        and math.isfinite(float(updated_at))
+        and updated_at > 0
         else now
     )
     clean_ws = str(workspace_dir or "").strip()
@@ -791,13 +846,14 @@ def import_conversation_data(
                             dur_ms = _safe_ledger_int(m.get("duration_ms"))
                             wrk_ms = _safe_ledger_int(m.get("worked_ms"))
                             trace_json = json.dumps(_parse_tool_trace(m.get("tool_trace")))
+                            media_json = json.dumps(_parse_media_list(m.get("media")))
                             ccur.execute(
                                 """
                                 INSERT INTO messages (
                                     id, conversation_id, role, content, thinking_content,
                                     provider_id, provider_name, model_id, thinking_level,
-                                    prompt_tokens, completion_tokens, cached_tokens, duration_ms, worked_ms, tool_trace_json, created_at
-                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    prompt_tokens, completion_tokens, cached_tokens, duration_ms, worked_ms, tool_trace_json, media_json, created_at
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                                 """,
                                 (
                                     new_msg_id,
@@ -815,6 +871,7 @@ def import_conversation_data(
                                     dur_ms,
                                     wrk_ms,
                                     trace_json,
+                                    media_json,
                                     msg_time,
                                 ),
                             )
@@ -851,6 +908,7 @@ def import_conversation_data(
                 conn.commit()
             except Exception:
                 unlink_conv_db_files(new_conv_id)
+                delete_conv_assets(new_conv_id)
                 raise
     return get_conversation(new_conv_id)
 
@@ -890,6 +948,7 @@ def delete_conversation(conv_id: str, only_if_empty: bool = False) -> bool:
 
         if deleted:
             unlink_conv_db_files(conv_id)
+            delete_conv_assets(conv_id)
     if deleted:
         prune_conv_lock(conv_id)
     return deleted
@@ -911,6 +970,7 @@ def add_message(
     worked_ms: int = 0,
     provider_name: str = "",
     tool_trace: Optional[List[Dict[str, Any]]] = None,
+    media: Optional[List[Dict[str, Any]]] = None,
 ) -> Optional[Dict[str, Any]]:
     if not conversation_id:
         return None
@@ -926,6 +986,8 @@ def add_message(
     resolved_provider_name = (provider_name or "").strip()
     clean_trace = _parse_tool_trace(tool_trace)
     trace_json = json.dumps(clean_trace)
+    clean_media = _parse_media_list(media)
+    media_json = json.dumps(clean_media)
 
     try:
         with get_conv_lock(conversation_id):
@@ -950,8 +1012,8 @@ def add_message(
                     INSERT INTO messages (
                         id, conversation_id, role, content, thinking_content,
                         provider_id, provider_name, model_id, thinking_level,
-                        prompt_tokens, completion_tokens, cached_tokens, duration_ms, worked_ms, tool_trace_json, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        prompt_tokens, completion_tokens, cached_tokens, duration_ms, worked_ms, tool_trace_json, media_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         msg_id,
@@ -969,6 +1031,7 @@ def add_message(
                         clean_duration_ms,
                         clean_worked_ms,
                         trace_json,
+                        media_json,
                         now,
                     ),
                 )
@@ -1016,6 +1079,7 @@ def add_message(
         "duration_ms": clean_duration_ms,
         "worked_ms": clean_worked_ms,
         "tool_trace": clean_trace,
+        "media": clean_media,
         "created_at": now,
     }
 
@@ -1389,6 +1453,14 @@ def rewind_conversation_to_message(
                     reverted_count += 1
 
             op_sym = ">=" if include_self else ">"
+            removed_media_rows = ccur.execute(
+                f"SELECT media_json FROM messages WHERE conversation_id = ? AND (created_at > ? OR (created_at = ? AND rowid {op_sym} ?))",
+                (conversation_id, target_time, target_time, target_rowid),
+            ).fetchall()
+            removed_media_files: List[str] = []
+            for rm_row in removed_media_rows:
+                if "media_json" in rm_row.keys():
+                    removed_media_files.extend(item["filename"] for item in _parse_media_list(rm_row["media_json"]))
             ccur.execute(
                 f"DELETE FROM messages WHERE conversation_id = ? AND (created_at > ? OR (created_at = ? AND rowid {op_sym} ?))",
                 (conversation_id, target_time, target_time, target_rowid),
@@ -1408,6 +1480,8 @@ def rewind_conversation_to_message(
 
             msg_cnt, asst_cnt = _count_messages_in_cursor(ccur, conversation_id)
             cconn.commit()
+            if removed_media_files:
+                delete_media_assets(conversation_id, removed_media_files)
             if deleted_count > 0 or reverted_count > 0:
                 try:
                     cconn.execute("PRAGMA incremental_vacuum;")

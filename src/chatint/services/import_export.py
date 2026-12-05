@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional
@@ -32,10 +33,42 @@ def _sanitize_msg_role(role: Any) -> str:
 
 
 def _safe_nonneg_int(val: Any) -> int:
-    try:
-        return max(0, int(val or 0))
-    except (TypeError, ValueError):
+    if isinstance(val, bool) or val is None:
         return 0
+    try:
+        fval = float(val)
+        if not math.isfinite(fval):
+            return 0
+        return max(0, int(fval))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _sanitize_media_list(raw_media: Any) -> List[Dict[str, Any]]:
+    if not isinstance(raw_media, list):
+        return []
+    out: List[Dict[str, Any]] = []
+    for item in raw_media:
+        if not isinstance(item, dict):
+            continue
+        fname = str(item.get("filename") or "").strip()
+        if not fname:
+            continue
+        kind = str(item.get("kind") or "file").strip().lower()
+        if kind not in ("image", "audio", "video", "file"):
+            kind = "file"
+        out.append({
+            "id": str(item.get("id") or fname.rsplit(".", 1)[0]).strip(),
+            "filename": fname,
+            "mime_type": str(item.get("mime_type") or "application/octet-stream").strip(),
+            "kind": kind,
+            "size_bytes": _safe_nonneg_int(item.get("size_bytes")),
+            "label": str(item.get("label") or "").strip()[:120],
+        })
+    return out
+
+
+_MD_ATTACHMENT_NOTE_RE = re.compile(r"^>\s*\*\[Attachment:\s+[^\]]+\]\*\s*$")
 
 
 def read_chat_file_safely(path: Path) -> str:
@@ -226,6 +259,8 @@ def format_conversation_markdown(conv: Dict[str, Any]) -> str:
                 msg_meta[tok_k] = _safe_nonneg_int(msg.get(tok_k))
         if isinstance(msg.get("tool_trace"), list) and msg["tool_trace"]:
             msg_meta["tool_trace"] = [item for item in msg["tool_trace"] if isinstance(item, dict)]
+        if isinstance(msg.get("media"), list) and msg["media"]:
+            msg_meta["media"] = [item for item in msg["media"] if isinstance(item, dict) and item.get("filename")]
         if isinstance(msg.get("created_at"), (int, float)):
             msg_meta["created_at"] = float(msg["created_at"])
         if msg_meta:
@@ -239,6 +274,16 @@ def format_conversation_markdown(conv: Dict[str, Any]) -> str:
                 "<!-- chatint-thought-end -->\n"
             )
         escaped_body = _escape_content_for_markdown(str(msg.get("content", "") or ""))
+        if isinstance(msg.get("media"), list) and msg["media"]:
+            att_notes = []
+            for m_item in msg["media"]:
+                if not isinstance(m_item, dict) or not m_item.get("filename"):
+                    continue
+                sz = _safe_nonneg_int(m_item.get("size_bytes"))
+                sz_lbl = f"{sz / 1_048_576:.1f} MB" if sz >= 1_048_576 else (f"{sz / 1024:.1f} KB" if sz >= 1024 else f"{sz} B")
+                att_notes.append(f"> *[Attachment: {m_item['filename']} ({m_item.get('mime_type') or 'file'}, {sz_lbl})]*")
+            if att_notes:
+                escaped_body = f"{escaped_body}\n\n" + "\n".join(att_notes) if escaped_body.strip() else "\n".join(att_notes)
         lines.append(f"{escaped_body}\n")
 
     return "\n".join(lines)
@@ -247,6 +292,8 @@ def format_conversation_markdown(conv: Dict[str, Any]) -> str:
 def _normalize_json_msg(m: Dict[str, Any]) -> Dict[str, Any]:
     raw_trace = m.get("tool_trace")
     tool_trace = [item for item in raw_trace if isinstance(item, dict)] if isinstance(raw_trace, list) else []
+    raw_media = m.get("media")
+    media_list = _sanitize_media_list(raw_media)
     out: Dict[str, Any] = {
         "role": _sanitize_msg_role(m.get("role", "user")),
         "content": str(m.get("content", "") or ""),
@@ -261,8 +308,13 @@ def _normalize_json_msg(m: Dict[str, Any]) -> Dict[str, Any]:
         "duration_ms": _safe_nonneg_int(m.get("duration_ms")),
         "worked_ms": _safe_nonneg_int(m.get("worked_ms")),
         "tool_trace": tool_trace,
+        "media": media_list,
     }
-    if isinstance(m.get("created_at"), (int, float)) and type(m.get("created_at")) is not bool:
+    if (
+        isinstance(m.get("created_at"), (int, float))
+        and type(m.get("created_at")) is not bool
+        and math.isfinite(float(m["created_at"]))
+    ):
         out["created_at"] = float(m["created_at"])
     return out
 
@@ -410,10 +462,20 @@ def parse_chat_file_content(content: str, filename: str = "") -> Dict[str, Any]:
             search_body = "".join(masked_parts)
 
             delim_match = _THOUGHT_DELIM_RE.search(search_body)
+            if not delim_match and body.lstrip().startswith("<!-- chatint-thought-start -->"):
+                # Delimited thought block at message start may contain an unclosed code fence
+                delim_match = _THOUGHT_DELIM_RE.match(body.lstrip())
+                if delim_match:
+                    lead_ws = len(body) - len(body.lstrip())
+                    thinking_content = _unescape_details_from_markdown(
+                        body[lead_ws + delim_match.start(1) : lead_ws + delim_match.end(1)].strip()
+                    )
+                    body = (body[: lead_ws + delim_match.start()] + "\n" + body[lead_ws + delim_match.end() :]).strip()
+                    delim_match = None
             if delim_match:
                 thinking_content = _unescape_details_from_markdown(body[delim_match.start(1) : delim_match.end(1)].strip())
                 body = (body[: delim_match.start()] + "\n" + body[delim_match.end() :]).strip()
-            else:
+            elif not thinking_content:
                 legacy_match = _LEGACY_THOUGHT_RE.search(search_body)
                 if legacy_match:
                     thinking_content = _unescape_details_from_markdown(body[legacy_match.start(1) : legacy_match.end(1)].strip())
@@ -426,6 +488,17 @@ def parse_chat_file_content(content: str, filename: str = "") -> Dict[str, Any]:
         )
         raw_trace = current_msg_meta.get("tool_trace")
         msg_trace = [item for item in raw_trace if isinstance(item, dict)] if isinstance(raw_trace, list) else []
+        msg_media = _sanitize_media_list(current_msg_meta.get("media"))
+        if msg_media and body:
+            body_lines = body.splitlines()
+            while body_lines and (not body_lines[-1].strip() or _MD_ATTACHMENT_NOTE_RE.match(body_lines[-1].strip())):
+                if _MD_ATTACHMENT_NOTE_RE.match(body_lines[-1].strip()):
+                    body_lines.pop()
+                elif len(body_lines) >= 2 and _MD_ATTACHMENT_NOTE_RE.match(body_lines[-2].strip()):
+                    body_lines.pop()
+                else:
+                    break
+            body = "\n".join(body_lines).rstrip()
         msg_entry: Dict[str, Any] = {
             "role": current_role,
             "content": body,
@@ -440,8 +513,13 @@ def parse_chat_file_content(content: str, filename: str = "") -> Dict[str, Any]:
             "duration_ms": _safe_nonneg_int(current_msg_meta.get("duration_ms")),
             "worked_ms": _safe_nonneg_int(current_msg_meta.get("worked_ms")),
             "tool_trace": msg_trace,
+            "media": msg_media,
         }
-        if isinstance(current_msg_meta.get("created_at"), (int, float)) and type(current_msg_meta.get("created_at")) is not bool:
+        if (
+            isinstance(current_msg_meta.get("created_at"), (int, float))
+            and type(current_msg_meta.get("created_at")) is not bool
+            and math.isfinite(float(current_msg_meta["created_at"]))
+        ):
             msg_entry["created_at"] = float(current_msg_meta["created_at"])
         messages.append(msg_entry)
 
@@ -586,6 +664,7 @@ def parse_chat_file_content(content: str, filename: str = "") -> Dict[str, Any]:
             "duration_ms": 0,
             "worked_ms": 0,
             "tool_trace": [],
+            "media": [],
         })
 
     result: Dict[str, Any] = {
