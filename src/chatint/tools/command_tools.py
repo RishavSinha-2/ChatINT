@@ -103,7 +103,7 @@ _UNC_PATH_RE = re.compile(r"^\\\\[^\\/\s]+\\[^\\/\s]+")
 _BARE_DRIVE_RE = re.compile(r"^[A-Za-z]:$")
 _PROTECTED_TOKEN_RE = re.compile(
     r"(?:^|[\\/])(?:\.env(?:\.[^\\/\s]+)?|chatint\.db(?:-[a-z]+|\.[a-z0-9_]+)?)\.?\s*(?:$|[\\/])"
-    r"|(?:^|[\\/])data[\\/](?:conversations|logs|agents(?:\.override)?\.md)\.?\s*(?:$|[\\/])",
+    r"|(?:^|[\\/])data[\\/](?:conversations|logs|assets|agents(?:\.override)?\.md)\.?\s*(?:$|[\\/])",
     re.IGNORECASE,
 )
 _REDIR_PREFIX_RE = re.compile(r"^(?:[0-9&*]?>>?|<)(.*)$")

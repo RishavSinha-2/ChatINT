@@ -19,6 +19,8 @@ from chatint.providers.base import (
     _ensure_post_tool_thinking_separator,
     _execute_adapter_tool_call,
     _flush_think_buffer,
+    _is_non_chat_model_error,
+    _is_vision_unsupported_error,
     _prepare_system_and_turns,
     _prepare_tool_session,
     _process_text_with_think_tags,
@@ -216,6 +218,7 @@ def _stream_anthropic(
 
         has_emitted_start = False
         stream_had_error = False
+        has_image_input = False
         actual_thinking_level = "none"
         total_executed_tool_calls = 0
 
@@ -284,6 +287,11 @@ def _stream_anthropic(
                             break
                         except anthropic.APIStatusError as api_err:
                             if api_err.status_code in (400, 422):
+                                err_str = str(api_err)
+                                if _is_non_chat_model_error(err_str) or (
+                                    has_image_input and _is_vision_unsupported_error(err_str)
+                                ):
+                                    raise
                                 if "tools" not in attempt_kwargs:
                                     clear_resolved_thinking_cache(provider_id, model_id, thinking_level)
                                 last_api_err = api_err
@@ -494,7 +502,6 @@ def _stream_anthropic(
             except Exception as e:
                 stream_had_error = True
                 _logger.warning("Anthropic streaming loop exception: %s", e)
-                _emit_error(bridge, tab_id, conversation_id, f"Streaming interrupted: {e}", stream_id=stream_id)
                 _flush_think_buffer(
                     think_buffer,
                     is_in_think_tag,
@@ -505,6 +512,7 @@ def _stream_anthropic(
                     conversation_id,
                     stream_id=stream_id,
                 )
+                _emit_error(bridge, tab_id, conversation_id, f"Streaming interrupted: {e}", stream_id=stream_id)
                 prompt_tokens += round_in
                 completion_tokens += round_out
                 cached_tokens += round_cached
@@ -609,10 +617,26 @@ def _stream_anthropic(
                         web_runner=_run_web_search_tool_call,
                     )
                     total_executed_tool_calls += 1
+                img_att = res.pop("_image_attachment", None) if isinstance(res, dict) else None
+                if isinstance(img_att, dict) and img_att.get("data_base64") and img_att.get("mime_type"):
+                    has_image_input = True
+                    tool_content: Any = [
+                        {"type": "text", "text": json.dumps(res, ensure_ascii=False)},
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": img_att["mime_type"],
+                                "data": img_att["data_base64"],
+                            },
+                        },
+                    ]
+                else:
+                    tool_content = json.dumps(res, ensure_ascii=False)
                 tool_results.append({
                     "type": "tool_result",
                     "tool_use_id": tb["id"],
-                    "content": json.dumps(res, ensure_ascii=False),
+                    "content": tool_content,
                 })
 
             if not tool_results or abort_event.is_set():

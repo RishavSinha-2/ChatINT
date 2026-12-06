@@ -1,7 +1,9 @@
 """Google Gemini native GenAI SDK ProviderAdapter implementation."""
 from __future__ import annotations
 
+import base64
 import itertools
+from pathlib import Path
 import threading
 import time
 from typing import Any, Dict, List, Optional
@@ -14,11 +16,14 @@ from chatint.providers.base import (
     _emit_api_error,
     _emit_chunk,
     _emit_error,
+    _emit_media_asset,
     _emit_start,
     _ensure_post_tool_separator,
     _ensure_post_tool_thinking_separator,
     _execute_adapter_tool_call,
     _flush_think_buffer,
+    _is_non_chat_model_error,
+    _is_vision_unsupported_error,
     _prepare_system_and_turns,
     _prepare_tool_session,
     _process_text_with_think_tags,
@@ -138,6 +143,7 @@ class GeminiAdapter(ProviderAdapter):
         agent_mode: str = "manual",
         tool_trace: Optional[List[Dict[str, Any]]] = None,
         timing_stats: Optional[Dict[str, int]] = None,
+        media_collector: Optional[List[Dict[str, Any]]] = None,
     ) -> tuple[List[str], List[str], int, int, int, bool, str]:
         return _stream_gemini(
             bridge=bridge,
@@ -157,6 +163,7 @@ class GeminiAdapter(ProviderAdapter):
             agent_mode=agent_mode,
             tool_trace=tool_trace,
             timing_stats=timing_stats,
+            media_collector=media_collector,
         )
 
 
@@ -178,6 +185,7 @@ def _stream_gemini(
     agent_mode: str = "manual",
     tool_trace: Optional[List[Dict[str, Any]]] = None,
     timing_stats: Optional[Dict[str, int]] = None,
+    media_collector: Optional[List[Dict[str, Any]]] = None,
 ) -> tuple[List[str], List[str], int, int, int, bool, str]:
     from google.genai import types as genai_types
 
@@ -253,16 +261,21 @@ def _stream_gemini(
             return genai_types.GenerateContentConfig(**cfg_kwargs)
 
         is_gen3_or_newer = is_gemini_3_or_newer(model_id)
+        has_image_input = False
 
         def _is_gemini_retryable_config_error(exc: Exception) -> bool:
             if isinstance(exc, (TypeError, ValueError, AttributeError)):
                 return True
+            low = str(exc).lower()
+            if _is_non_chat_model_error(low):
+                return False
+            if has_image_input and _is_vision_unsupported_error(low):
+                return False
             code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
             if code in (400, 422):
                 return True
             if code in (401, 403, 404, 429, 500, 502, 503, 504):
                 return False
-            low = str(exc).lower()
             if any(
                 tok in low
                 for tok in (
@@ -450,6 +463,9 @@ def _stream_gemini(
             round_cached = 0
             round_parts: List[Any] = []
             round_fn_calls: List[Any] = []
+            round_pcm_bytes: List[bytes] = []
+            round_pcm_mime = ""
+            unhandled_file_data_mimes: List[str] = []
 
             if active_stream is None:
                 break
@@ -483,13 +499,60 @@ def _stream_gemini(
                             continue
                         for part in parts:
                             round_parts.append(part)
+                            is_thought_part = bool(getattr(part, "thought", False))
                             fc = getattr(part, "function_call", None)
                             if fc and getattr(fc, "name", None):
                                 round_fn_calls.append(fc)
+                            inline_data = getattr(part, "inline_data", None)
+                            if inline_data is not None and not is_thought_part:
+                                raw_blob = getattr(inline_data, "data", None)
+                                if isinstance(raw_blob, str) and raw_blob:
+                                    try:
+                                        raw_blob = base64.b64decode(raw_blob)
+                                    except Exception:
+                                        raw_blob = b""
+                                if isinstance(raw_blob, (bytes, bytearray)) and len(raw_blob) > 0:
+                                    mime_val = str(getattr(inline_data, "mime_type", None) or "application/octet-stream")
+                                    base_m = mime_val.split(";", 1)[0].strip().lower()
+                                    if base_m in ("audio/pcm", "audio/l16", "audio/x-pcm", "audio/raw"):
+                                        round_pcm_bytes.append(bytes(raw_blob))
+                                        if not round_pcm_mime:
+                                            round_pcm_mime = mime_val
+                                    else:
+                                        _rec, media_err = _emit_media_asset(
+                                            bridge,
+                                            tab_id,
+                                            conversation_id,
+                                            bytes(raw_blob),
+                                            mime_val,
+                                            media_collector,
+                                            stream_id=stream_id,
+                                        )
+                                        if media_err:
+                                            _flush_think_buffer(
+                                                think_buffer,
+                                                is_in_think_tag,
+                                                full_content,
+                                                full_thinking,
+                                                bridge,
+                                                tab_id,
+                                                conversation_id,
+                                                stream_id=stream_id,
+                                            )
+                                            think_buffer = ""
+                                            stream_had_error = True
+                                            _emit_error(bridge, tab_id, conversation_id, media_err, stream_id=stream_id)
+                                            break
+                            elif inline_data is None and not is_thought_part:
+                                file_data = getattr(part, "file_data", None)
+                                if file_data is not None and getattr(file_data, "file_uri", None):
+                                    unhandled_file_data_mimes.append(
+                                        str(getattr(file_data, "mime_type", None) or "application/octet-stream")
+                                    )
                             part_text = getattr(part, "text", None)
                             if not isinstance(part_text, str) or not part_text:
                                 continue
-                            if getattr(part, "thought", False):
+                            if is_thought_part:
                                 if tool_round > 0 and not has_round_emitted_thinking:
                                     _ensure_post_tool_thinking_separator(
                                         full_thinking, bridge, tab_id, conversation_id, stream_id=stream_id
@@ -517,10 +580,13 @@ def _stream_gemini(
                                     stream_id=stream_id,
                                     has_round_visible_text=has_round_visible_text,
                                 )
+                        if stream_had_error:
+                            break
+                    if stream_had_error:
+                        break
             except Exception as e:
                 stream_had_error = True
                 _logger.warning("Gemini streaming loop exception: %s", e)
-                _emit_error(bridge, tab_id, conversation_id, f"Streaming interrupted: {e}", stream_id=stream_id)
                 _flush_think_buffer(
                     think_buffer,
                     is_in_think_tag,
@@ -531,6 +597,7 @@ def _stream_gemini(
                     conversation_id,
                     stream_id=stream_id,
                 )
+                _emit_error(bridge, tab_id, conversation_id, f"Streaming interrupted: {e}", stream_id=stream_id)
                 prompt_tokens += round_in
                 completion_tokens += round_out
                 cached_tokens += round_cached
@@ -566,6 +633,41 @@ def _stream_gemini(
             prompt_tokens += round_in
             completion_tokens += round_out
             cached_tokens += round_cached
+
+            if round_pcm_bytes and not stream_had_error and not abort_event.is_set():
+                _rec, media_err = _emit_media_asset(
+                    bridge,
+                    tab_id,
+                    conversation_id,
+                    b"".join(round_pcm_bytes),
+                    round_pcm_mime or "audio/pcm",
+                    media_collector,
+                    stream_id=stream_id,
+                )
+                if media_err:
+                    stream_had_error = True
+                    _emit_error(bridge, tab_id, conversation_id, media_err, stream_id=stream_id)
+
+            if stream_had_error:
+                break
+
+            if (
+                unhandled_file_data_mimes
+                and not full_content
+                and not full_thinking
+                and not round_fn_calls
+                and not media_collector
+            ):
+                stream_had_error = True
+                mime_desc = ", ".join(dict.fromkeys(unhandled_file_data_mimes))
+                _emit_error(
+                    bridge,
+                    tab_id,
+                    conversation_id,
+                    f"Model '{model_id}' returned a remote file reference ({mime_desc}) without inline data.",
+                    stream_id=stream_id,
+                )
+                break
 
             if not round_fn_calls or abort_event.is_set() or tool_round >= max_tool_rounds:
                 break
@@ -605,6 +707,7 @@ def _stream_gemini(
 
             contents.append(genai_types.Content(role="model", parts=coalesced_parts or round_parts))
             fn_response_parts = []
+            fallback_user_image_parts: List[Any] = []
             for fc in round_fn_calls:
                 if abort_event.is_set():
                     break
@@ -639,20 +742,48 @@ def _stream_gemini(
                         web_runner=_run_web_search_tool_call,
                     )
                     total_executed_tool_calls += 1
-                if raw_fc_id:
-                    fn_response_parts.append(
-                        genai_types.Part(
-                            function_response=genai_types.FunctionResponse(
-                                id=raw_fc_id, name=fc_name, response=res
+                img_att = res.pop("_image_attachment", None) if isinstance(res, dict) else None
+                fr_parts = None
+                if isinstance(img_att, dict) and img_att.get("data_base64") and img_att.get("mime_type"):
+                    has_image_input = True
+                    raw_img_bytes = base64.b64decode(img_att["data_base64"])
+                    if is_gen3_or_newer:
+                        fr_parts = [
+                            genai_types.FunctionResponsePart(
+                                inline_data=genai_types.FunctionResponseBlob(
+                                    mime_type=img_att["mime_type"],
+                                    data=raw_img_bytes,
+                                    display_name=Path(str(img_att.get("path") or "image")).name,
+                                )
                             )
+                        ]
+                    else:
+                        # Gemini 2.5/2.0 rejects FunctionResponse.parts; attach image in a trailing user Content turn
+                        fallback_user_image_parts.append(
+                            genai_types.Part.from_bytes(data=raw_img_bytes, mime_type=img_att["mime_type"])
                         )
-                    )
-                else:
-                    fn_response_parts.append(genai_types.Part.from_function_response(name=fc_name, response=res))
+                fr_kwargs: Dict[str, Any] = {"name": fc_name, "response": res}
+                if raw_fc_id:
+                    fr_kwargs["id"] = raw_fc_id
+                if fr_parts:
+                    fr_kwargs["parts"] = fr_parts
+                fn_response_parts.append(
+                    genai_types.Part(function_response=genai_types.FunctionResponse(**fr_kwargs))
+                )
 
             if not fn_response_parts or abort_event.is_set():
                 break
             contents.append(genai_types.Content(role="user", parts=fn_response_parts))
+            if fallback_user_image_parts:
+                contents.append(
+                    genai_types.Content(
+                        role="user",
+                        parts=[
+                            genai_types.Part.from_text(text="Attached workspace image(s) from view_image:"),
+                            *fallback_user_image_parts,
+                        ],
+                    )
+                )
 
         return (
             full_content,

@@ -202,6 +202,109 @@ def _emit_start(
     _safe_dispatch(bridge, payload)
 
 
+def _is_non_chat_model_error(err_text: str) -> bool:
+    """Return True when an API error clearly indicates a non-chat / incompatible endpoint model."""
+    low = str(err_text or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "not a chat model",
+            "not supported for generatecontent",
+            "does not support generatecontent",
+            "v1/completions",
+            "v1/audio",
+            "v1/images",
+            "v1/embeddings",
+            "v1/realtime",
+            "v1/responses",
+            "v1/moderations",
+            "does not support chat",
+        )
+    )
+
+
+def _is_vision_unsupported_error(err_text: str) -> bool:
+    """Return True when an API error indicates the selected model does not accept image inputs.
+    Callers MUST only invoke this when the request actually contains an image attachment.
+    """
+    low = str(err_text or "").lower()
+    if any(
+        tok in low
+        for tok in (
+            "does not support image",
+            "does not support vision",
+            "image input is not supported",
+            "support image input",
+            "unknown variant `image_url`",
+            "unknown variant image_url",
+            "multimodal function response",
+            "function_response.parts",
+        )
+    ):
+        return True
+    has_media_tok = any(tok in low for tok in ("image_url", "image input", "multimodal", "vision", "inline_data"))
+    has_reject_tok = any(tok in low for tok in ("not support", "unsupported", "invalid", "expected text"))
+    return has_media_tok and has_reject_tok
+
+
+def _emit_media_asset(
+    bridge: Any,
+    tab_id: str,
+    conversation_id: str,
+    raw_bytes: bytes,
+    mime_type: str,
+    media_collector: Optional[List[Dict[str, Any]]],
+    *,
+    stream_id: Optional[str] = None,
+    label: str = "",
+) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Validate independent asset caps, persist to data/assets/<conv_id>/, and emit media_chunk."""
+    if not raw_bytes:
+        return None, None
+    from chatint.storage.media_store import (
+        MAX_MEDIA_ASSET_BYTES,
+        get_conv_assets_size_bytes,
+        save_media_asset,
+    )
+    from chatint.storage.settings_repo import get_app_setting, mb_setting_to_bytes
+
+    if len(raw_bytes) > MAX_MEDIA_ASSET_BYTES:
+        return (
+            None,
+            f"Generated media ({len(raw_bytes) / 1_048_576:.1f} MB) exceeds the "
+            f"{MAX_MEDIA_ASSET_BYTES // 1_048_576} MB single-asset limit.",
+        )
+
+    limit_setting = get_app_setting("max_chat_assets_size_mb", "100")
+    limit_bytes = mb_setting_to_bytes(limit_setting)
+    if limit_bytes > 0:
+        cur_bytes = get_conv_assets_size_bytes(conversation_id)
+        if cur_bytes + len(raw_bytes) > limit_bytes:
+            return (
+                None,
+                f"This chat reached its {limit_setting} MB asset limit "
+                f"({cur_bytes / 1_048_576:.1f} MB used). Raise Max Assets Per Chat in Settings -> General.",
+            )
+
+    try:
+        record = save_media_asset(conversation_id, raw_bytes, mime_type, label=label)
+    except Exception as exc:
+        return None, f"Failed to save generated media: {exc}"
+
+    if media_collector is not None:
+        media_collector.append(record)
+    payload: Dict[str, Any] = {
+        "type": "media_chunk",
+        "tab_id": tab_id,
+        "conversation_id": conversation_id,
+        "media": record,
+    }
+    if stream_id:
+        payload["stream_id"] = stream_id
+    _safe_dispatch(bridge, payload)
+    return record, None
+
+
 def _emit_chunk(
     bridge: Any,
     tab_id: str,
@@ -490,6 +593,14 @@ def _summarize_tool_step(tool_name: str, args: Dict[str, Any], result: Optional[
         if not result.get("ok", True):
             return str(result.get("error") or "Read failed"), arg_prev
         return f"Read {result.get('path', path_val)} ({result.get('start_line', 1)}-{result.get('end_line', 0)})", arg_prev
+    if tool_name == "view_image":
+        path_val = str(args.get("path") or "")
+        arg_prev = path_val[:140]
+        if result is None:
+            return f"Viewing {path_val}", arg_prev
+        if not result.get("ok", True):
+            return str(result.get("error") or "View image failed"), arg_prev
+        return f"Viewed {result.get('path', path_val)} ({result.get('mime_type') or 'image'})", arg_prev
     if tool_name == "search_files":
         q_val = str(args.get("query") or "")
         arg_prev = f"{q_val} in {args.get('path') or '.'}"[:140]
@@ -550,6 +661,8 @@ def _build_result_preview(tool_name: str, result: Dict[str, Any]) -> str:
         return str(result.get("error") or "Tool error")[:300]
     if tool_name == "read_file":
         return str(result.get("content") or "")[:300]
+    if tool_name == "view_image":
+        return f"{result.get('path', '')} ({result.get('mime_type') or 'image'}, {int(result.get('size_bytes') or 0)} bytes)"[:300]
     if tool_name == "list_dir":
         names = [str(e.get("path") or "") for e in (result.get("entries") or [])[:12]]
         return ", ".join(names)[:300]

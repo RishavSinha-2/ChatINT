@@ -1,6 +1,7 @@
 """OpenAI & OpenAI-compatible ProviderAdapter implementation."""
 from __future__ import annotations
 
+import base64
 import itertools
 import json
 import re
@@ -15,11 +16,14 @@ from chatint.providers.base import (
     _emit_api_error,
     _emit_chunk,
     _emit_error,
+    _emit_media_asset,
     _emit_start,
     _ensure_post_tool_separator,
     _ensure_post_tool_thinking_separator,
     _execute_adapter_tool_call,
     _flush_think_buffer,
+    _is_non_chat_model_error,
+    _is_vision_unsupported_error,
     _prepare_system_and_turns,
     _prepare_tool_session,
     _process_text_with_think_tags,
@@ -36,8 +40,67 @@ from chatint.web_search_tool import MAX_TOOL_CALLS_PER_PROMPT, MAX_TOOL_ROUNDS
 _logger = get_logger("chatint.providers.openai")
 
 
-def _is_openai_retryable_param_error(api_err: Any) -> bool:
-    return getattr(api_err, "status_code", None) in (400, 422)
+_DATA_URI_RE = re.compile(r"^data:([^,\s]+);base64,([A-Za-z0-9+/=\s]+)$", re.IGNORECASE)
+
+
+def _parse_base64_data_uri(raw_url: Any) -> Optional[tuple[str, bytes]]:
+    if not isinstance(raw_url, str):
+        return None
+    m = _DATA_URI_RE.match(raw_url.strip())
+    if not m:
+        return None
+    try:
+        raw = base64.b64decode(m.group(2))
+        return (m.group(1).strip().lower(), raw) if raw else None
+    except Exception:
+        return None
+
+
+def _detect_audio_mime(raw_bytes: bytes, hint: str = "") -> str:
+    h = str(hint or "").strip().lower()
+    # Explicit PCM hints must take precedence over short 2-byte MP3 sync patterns
+    if h in ("pcm", "pcm16", "l16", "audio/pcm", "audio/l16", "audio/x-pcm", "raw"):
+        return "audio/pcm"
+    if raw_bytes.startswith(b"RIFF") and raw_bytes[8:12] == b"WAVE":
+        return "audio/wav"
+    if raw_bytes.startswith(b"OggS"):
+        return "audio/ogg"
+    if raw_bytes.startswith(b"fLaC"):
+        return "audio/flac"
+    if raw_bytes.startswith(b"\x1a\x45\xdf\xa3"):
+        return "audio/webm"
+    if len(raw_bytes) >= 12 and raw_bytes[4:8] == b"ftyp":
+        return "audio/mp4"
+    if raw_bytes.startswith(b"ID3"):
+        return "audio/mpeg"
+    if h in ("mp3", "audio/mpeg", "audio/mp3"):
+        return "audio/mpeg"
+    if h in ("wav", "audio/wav"):
+        return "audio/wav"
+    if h in ("ogg", "opus", "audio/ogg"):
+        return "audio/ogg"
+    if h in ("aac", "audio/aac"):
+        return "audio/aac"
+    if h in ("m4a", "mp4", "audio/mp4"):
+        return "audio/mp4"
+    if h in ("webm", "audio/webm"):
+        return "audio/webm"
+    if h in ("flac", "audio/flac"):
+        return "audio/flac"
+    if raw_bytes[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2"):
+        return "audio/mpeg"
+    return "audio/pcm"
+
+
+def _is_openai_retryable_param_error(api_err: Any, *, has_image_input: bool = False) -> bool:
+    if getattr(api_err, "status_code", None) not in (400, 422):
+        return False
+    err_str = str(api_err)
+    if _is_non_chat_model_error(err_str):
+        return False
+    if has_image_input and _is_vision_unsupported_error(err_str):
+        return False
+    return True
 
 
 def _clamp_openai_effort(provider_id: str, model_id: str, effort: Optional[str]) -> Optional[str]:
@@ -138,6 +201,7 @@ class OpenAIAdapter(ProviderAdapter):
         agent_mode: str = "manual",
         tool_trace: Optional[List[Dict[str, Any]]] = None,
         timing_stats: Optional[Dict[str, int]] = None,
+        media_collector: Optional[List[Dict[str, Any]]] = None,
     ) -> tuple[List[str], List[str], int, int, int, bool, str]:
         return _stream_openai(
             bridge,
@@ -157,6 +221,7 @@ class OpenAIAdapter(ProviderAdapter):
             agent_mode=agent_mode,
             tool_trace=tool_trace,
             timing_stats=timing_stats,
+            media_collector=media_collector,
         )
 
 
@@ -178,6 +243,7 @@ def _stream_openai(
     agent_mode: str = "manual",
     tool_trace: Optional[List[Dict[str, Any]]] = None,
     timing_stats: Optional[Dict[str, int]] = None,
+    media_collector: Optional[List[Dict[str, Any]]] = None,
 ) -> tuple[List[str], List[str], int, int, int, bool, str]:
     import openai
 
@@ -222,6 +288,7 @@ def _stream_openai(
 
         has_emitted_start = False
         stream_had_error = False
+        has_image_input = False
         actual_thinking_level = "none"
         include_stream_options = True
         total_executed_tool_calls = 0
@@ -232,11 +299,14 @@ def _stream_openai(
             if tool_round > 0:
                 _ensure_post_tool_separator(full_content, bridge, tab_id, conversation_id, stream_id=stream_id)
 
-            round_tools = (
+            allow_tools_this_round = bool(
                 openai_tools
-                if (tool_round < max_tool_rounds and total_executed_tool_calls < max_tool_calls)
-                else []
+                and tool_round < max_tool_rounds
+                and total_executed_tool_calls < max_tool_calls
             )
+            has_tool_history = bool(openai_tools) and (tool_round > 0 or total_executed_tool_calls > 0)
+            round_tools = openai_tools if (allow_tools_this_round or has_tool_history) else []
+            round_tool_choice = "auto" if allow_tools_this_round else ("none" if has_tool_history else None)
             response_stream = None
             raw_stream_handle: Any = None
             last_api_err = None
@@ -293,7 +363,7 @@ def _stream_openai(
                     kw["reasoning_effort"] = eff_val
                 if use_tools and active_tools:
                     kw["tools"] = active_tools
-                    kw["tool_choice"] = "auto"
+                    kw["tool_choice"] = round_tool_choice or "auto"
 
                 try:
                     attempt_start = time.perf_counter()
@@ -308,7 +378,7 @@ def _stream_openai(
                     last_api_err = None
                     return wrapped_stream
                 except openai.APIStatusError as api_err:
-                    if not _is_openai_retryable_param_error(api_err):
+                    if not _is_openai_retryable_param_error(api_err, has_image_input=has_image_input):
                         raise
                     last_api_err = api_err
                     err_low = str(api_err).lower()
@@ -334,7 +404,7 @@ def _stream_openai(
                             last_api_err = None
                             return wrapped_stream
                         except openai.APIStatusError as retry_err:
-                            if not _is_openai_retryable_param_error(retry_err):
+                            if not _is_openai_retryable_param_error(retry_err, has_image_input=has_image_input):
                                 raise
                             last_api_err = retry_err
                     # Only clear cached thinking level if the attempt without tools also failed
@@ -428,6 +498,9 @@ def _stream_openai(
             round_cached = 0
             round_text_parts: List[str] = []
             round_reasoning_parts: List[str] = []
+            round_audio_bytes: List[bytes] = []
+            round_audio_b64_rem = ""
+            round_audio_format_hint = ""
             tool_calls_acc: Dict[int, Dict[str, str]] = {}
 
             if response_stream is None:
@@ -494,6 +567,157 @@ def _stream_openai(
                             stream_id=stream_id,
                             has_round_visible_text=has_round_visible_text,
                         )
+                    elif isinstance(content_chunk, list):
+                        for block in content_chunk:
+                            b_type = block.get("type") if isinstance(block, dict) else getattr(block, "type", None)
+                            if b_type == "text":
+                                b_text = block.get("text") if isinstance(block, dict) else getattr(block, "text", None)
+                                if isinstance(b_text, str) and b_text:
+                                    round_text_parts.append(b_text)
+                                    think_buffer, is_in_think_tag = _process_text_with_think_tags(
+                                        b_text,
+                                        think_buffer,
+                                        is_in_think_tag,
+                                        full_content,
+                                        full_thinking,
+                                        bridge,
+                                        tab_id,
+                                        conversation_id,
+                                        stream_id=stream_id,
+                                        has_round_visible_text=has_round_visible_text,
+                                    )
+                            elif b_type == "image_url":
+                                img_obj = block.get("image_url") if isinstance(block, dict) else getattr(block, "image_url", None)
+                                raw_url = img_obj.get("url") if isinstance(img_obj, dict) else getattr(img_obj, "url", None)
+                                parsed_uri = _parse_base64_data_uri(raw_url)
+                                if parsed_uri:
+                                    _rec, media_err = _emit_media_asset(
+                                        bridge,
+                                        tab_id,
+                                        conversation_id,
+                                        parsed_uri[1],
+                                        parsed_uri[0],
+                                        media_collector,
+                                        stream_id=stream_id,
+                                    )
+                                    if media_err:
+                                        _flush_think_buffer(
+                                            think_buffer,
+                                            is_in_think_tag,
+                                            full_content,
+                                            full_thinking,
+                                            bridge,
+                                            tab_id,
+                                            conversation_id,
+                                            stream_id=stream_id,
+                                        )
+                                        think_buffer = ""
+                                        stream_had_error = True
+                                        _emit_error(bridge, tab_id, conversation_id, media_err, stream_id=stream_id)
+                                        break
+
+                    if stream_had_error:
+                        break
+
+                    # OpenRouter / OpenAI-compatible `delta.images` support
+                    delta_images = getattr(delta, "images", None)
+                    if not delta_images and hasattr(delta, "model_extra") and isinstance(delta.model_extra, dict):
+                        delta_images = delta.model_extra.get("images")
+                    if isinstance(delta_images, list):
+                        for img_item in delta_images:
+                            img_url_obj = (
+                                img_item.get("image_url")
+                                if isinstance(img_item, dict)
+                                else getattr(img_item, "image_url", None)
+                            )
+                            raw_url = (
+                                img_url_obj.get("url")
+                                if isinstance(img_url_obj, dict)
+                                else getattr(img_url_obj, "url", None)
+                            )
+                            if not raw_url:
+                                raw_url = img_item.get("url") if isinstance(img_item, dict) else getattr(img_item, "url", None)
+                            parsed_uri = _parse_base64_data_uri(raw_url)
+                            if parsed_uri:
+                                _rec, media_err = _emit_media_asset(
+                                    bridge,
+                                    tab_id,
+                                    conversation_id,
+                                    parsed_uri[1],
+                                    parsed_uri[0],
+                                    media_collector,
+                                    stream_id=stream_id,
+                                )
+                                if media_err:
+                                    _flush_think_buffer(
+                                        think_buffer,
+                                        is_in_think_tag,
+                                        full_content,
+                                        full_thinking,
+                                        bridge,
+                                        tab_id,
+                                        conversation_id,
+                                        stream_id=stream_id,
+                                    )
+                                    think_buffer = ""
+                                    stream_had_error = True
+                                    _emit_error(bridge, tab_id, conversation_id, media_err, stream_id=stream_id)
+                                    break
+                    if stream_had_error:
+                        break
+
+                    # OpenAI audio chat models (`delta.audio`)
+                    delta_audio = getattr(delta, "audio", None)
+                    if not delta_audio and hasattr(delta, "model_extra") and isinstance(delta.model_extra, dict):
+                        delta_audio = delta.model_extra.get("audio")
+                    if delta_audio is not None:
+                        a_data = delta_audio.get("data") if isinstance(delta_audio, dict) else getattr(delta_audio, "data", None)
+                        a_trans = (
+                            delta_audio.get("transcript")
+                            if isinstance(delta_audio, dict)
+                            else getattr(delta_audio, "transcript", None)
+                        )
+                        a_fmt = delta_audio.get("format") if isinstance(delta_audio, dict) else getattr(delta_audio, "format", None)
+                        if isinstance(a_fmt, str) and a_fmt.strip():
+                            round_audio_format_hint = a_fmt.strip()
+                        if isinstance(a_data, str) and a_data:
+                            # Each SSE delta.audio.data chunk is independently Base64-encoded (may end with '=' / '==')
+                            cleaned_b64 = "".join(a_data.split())
+                            if cleaned_b64:
+                                if "=" in cleaned_b64 or (not round_audio_b64_rem and len(cleaned_b64) % 4 == 0):
+                                    if round_audio_b64_rem:
+                                        try:
+                                            round_audio_bytes.append(base64.b64decode(round_audio_b64_rem))
+                                        except Exception:
+                                            pass
+                                        round_audio_b64_rem = ""
+                                    try:
+                                        round_audio_bytes.append(base64.b64decode(cleaned_b64))
+                                    except Exception:
+                                        pass
+                                else:
+                                    combined = round_audio_b64_rem + cleaned_b64
+                                    usable = (len(combined) // 4) * 4
+                                    if usable:
+                                        try:
+                                            round_audio_bytes.append(base64.b64decode(combined[:usable]))
+                                        except Exception:
+                                            pass
+                                    round_audio_b64_rem = combined[usable:]
+                        if isinstance(a_trans, str) and a_trans and not content_chunk:
+                            round_text_parts.append(a_trans)
+                            think_buffer, is_in_think_tag = _process_text_with_think_tags(
+                                a_trans,
+                                think_buffer,
+                                is_in_think_tag,
+                                full_content,
+                                full_thinking,
+                                bridge,
+                                tab_id,
+                                conversation_id,
+                                stream_id=stream_id,
+                                has_round_visible_text=has_round_visible_text,
+                            )
 
                     for tc in getattr(delta, "tool_calls", None) or []:
                         raw_idx = getattr(tc, "index", None)
@@ -528,7 +752,6 @@ def _stream_openai(
             except Exception as e:
                 stream_had_error = True
                 _logger.warning("OpenAI streaming loop exception: %s", e)
-                _emit_error(bridge, tab_id, conversation_id, f"Streaming interrupted: {e}", stream_id=stream_id)
                 _flush_think_buffer(
                     think_buffer,
                     is_in_think_tag,
@@ -539,6 +762,7 @@ def _stream_openai(
                     conversation_id,
                     stream_id=stream_id,
                 )
+                _emit_error(bridge, tab_id, conversation_id, f"Streaming interrupted: {e}", stream_id=stream_id)
                 prompt_tokens += round_in
                 completion_tokens += round_out
                 cached_tokens += round_cached
@@ -571,6 +795,34 @@ def _stream_openai(
             completion_tokens += round_out
             cached_tokens += round_cached
 
+            if round_audio_b64_rem and not stream_had_error and not abort_event.is_set():
+                try:
+                    pad = "=" * ((4 - len(round_audio_b64_rem) % 4) % 4)
+                    round_audio_bytes.append(base64.b64decode(round_audio_b64_rem + pad))
+                except Exception:
+                    pass
+                round_audio_b64_rem = ""
+
+            if round_audio_bytes and not stream_had_error and not abort_event.is_set():
+                raw_audio = b"".join(round_audio_bytes)
+                if raw_audio:
+                    audio_mime = _detect_audio_mime(raw_audio, round_audio_format_hint)
+                    _rec, media_err = _emit_media_asset(
+                        bridge,
+                        tab_id,
+                        conversation_id,
+                        raw_audio,
+                        audio_mime,
+                        media_collector,
+                        stream_id=stream_id,
+                    )
+                    if media_err:
+                        stream_had_error = True
+                        _emit_error(bridge, tab_id, conversation_id, media_err, stream_id=stream_id)
+
+            if stream_had_error:
+                break
+
             ordered_calls = [tool_calls_acc[i] for i in sorted(tool_calls_acc) if tool_calls_acc[i].get("name")]
             if not ordered_calls or abort_event.is_set() or tool_round >= max_tool_rounds:
                 break
@@ -592,6 +844,7 @@ def _stream_openai(
                 assistant_msg["reasoning_content"] = reasoning_str
             normalized_messages.append(assistant_msg)
 
+            round_tool_images: List[Dict[str, Any]] = []
             for idx, tc in enumerate(ordered_calls):
                 if abort_event.is_set():
                     break
@@ -619,11 +872,30 @@ def _stream_openai(
                         web_runner=_run_web_search_tool_call,
                     )
                     total_executed_tool_calls += 1
+                img_att = res.pop("_image_attachment", None) if isinstance(res, dict) else None
+                if isinstance(img_att, dict) and img_att.get("data_base64") and img_att.get("mime_type"):
+                    round_tool_images.append(img_att)
                 normalized_messages.append({
                     "role": "tool",
                     "tool_call_id": call_id,
                     "content": json.dumps(res, ensure_ascii=False),
                 })
+
+            if round_tool_images and not abort_event.is_set():
+                has_image_input = True
+                user_img_blocks: List[Dict[str, Any]] = [
+                    {
+                        "type": "text",
+                        "text": "Attached workspace image(s) from view_image: "
+                        + ", ".join(str(im.get("path") or "image") for im in round_tool_images),
+                    }
+                ]
+                for im in round_tool_images:
+                    user_img_blocks.append({
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{im['mime_type']};base64,{im['data_base64']}"},
+                    })
+                normalized_messages.append({"role": "user", "content": user_img_blocks})
 
         return (
             full_content,

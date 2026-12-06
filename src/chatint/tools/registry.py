@@ -151,7 +151,7 @@ def build_tools_system_hint(
             parts.append(
                 "Agent Workspace Mode is active.\n"
                 f"Workspace root: `{clean_ws}` (keep all file operations and commands strictly inside this folder; never navigate, edit, or delete outside it).\n"
-                "Available agent tools: `list_dir`, `read_file`, `search_files`, `write_file`, `edit_file`, `delete_file`, `run_command`, `fetch_url`.\n"
+                "Available agent tools: `list_dir`, `read_file`, `view_image`, `search_files`, `write_file`, `edit_file`, `delete_file`, `run_command`, `fetch_url`.\n"
                 "Always inspect files with `list_dir`, `search_files`, or `read_file` before modifying or deleting them. "
                 "Prefer `read_file`, `write_file`, `edit_file`, and `delete_file` for file operations instead of shell redirections.\n"
                 f"{approval_note}\n"

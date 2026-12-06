@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import base64
 import collections
 import functools
 import json
+import mimetypes
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -42,11 +45,13 @@ from chatint.db import (
     get_conversation,
     get_conversations,
     get_google_search_request_totals,
+    get_media_asset_path,
     get_providers,
     get_storage_summary,
     get_tabs_state,
     get_token_stats,
     get_web_search_models,
+    guess_asset_mime,
     import_conversation_data as db_import_conversation_data,
     is_default_conversation_title,
     is_saved_secret_non_placeholder,
@@ -54,6 +59,7 @@ from chatint.db import (
     mask_api_key,
     message_exists,
     preview_message_file_reversal,
+    read_media_asset_bytes,
     resolve_message_id,
     rewind_conversation_to_message,
     save_app_settings,
@@ -95,6 +101,8 @@ PUBLIC_RPC_METHODS: tuple[str, ...] = (
     "update_conversation_settings",
     "delete_conversation",
     "export_conversation",
+    "get_media_asset",
+    "save_media_asset",
     "save_tabs_state",
     "send_message",
     "preview_file_reversal",
@@ -511,6 +519,7 @@ class DesktopBridge:
             or (m.get("content") or "").strip()
             or (m.get("thinking_content") or "").strip()
             or bool(m.get("tool_trace"))
+            or bool(m.get("media"))
         ]
 
         history = all_msgs[-max_context:] if max_context > 0 else all_msgs
@@ -526,11 +535,22 @@ class DesktopBridge:
             raw_content = m.get("content", "")
             has_text = bool((raw_content or "").strip())
             has_trace = role == "assistant" and bool(m.get("tool_trace"))
-            content = raw_content if has_text else ("" if has_trace else ("[Response stopped]" if role == "assistant" else ""))
+            media_items = m.get("media") if (role == "assistant" and isinstance(m.get("media"), list)) else []
+            has_media = bool(media_items)
+            content = raw_content if has_text else ("" if (has_trace or has_media) else ("[Response stopped]" if role == "assistant" else ""))
             if has_trace:
                 trace_note = _format_tool_trace_summary(m.get("tool_trace"))
                 if trace_note:
                     content = f"{content}\n\n{trace_note}" if content else trace_note
+            if has_media:
+                media_desc = ", ".join(
+                    f"{it.get('filename', 'file')} ({it.get('mime_type', 'file')})"
+                    for it in media_items
+                    if isinstance(it, dict)
+                )
+                if media_desc:
+                    media_note = f"[Generated media: {media_desc}]"
+                    content = f"{content}\n\n{media_note}" if content else media_note
             if not content:
                 continue
             if context_msgs and context_msgs[-1]["role"] == role and role in ("user", "assistant"):
@@ -946,6 +966,63 @@ class DesktopBridge:
                 return {"error": f"Failed to save file: {e}"}
 
         return {"content": content, "format": format_type, "filename": default_filename}
+
+    @_guarded_rpc
+    def get_media_asset(self, conv_id: str, filename: str) -> Dict[str, Any]:
+        """Read a validated conversation media asset as base64 for WebView2 blob hydration."""
+        try:
+            raw = read_media_asset_bytes(conv_id, filename)
+        except ValueError as exc:
+            return {"error": str(exc)}
+        if raw is None:
+            return {"missing": True, "filename": str(filename or "")}
+        guessed_mime = guess_asset_mime(str(filename))
+        return {
+            "ok": True,
+            "filename": str(filename),
+            "mime_type": guessed_mime,
+            "size_bytes": len(raw),
+            "data_base64": base64.b64encode(raw).decode("ascii"),
+        }
+
+    @_guarded_rpc
+    def save_media_asset(self, conv_id: str, filename: str) -> Dict[str, Any]:
+        """Copy a validated conversation media asset to a user-selected path via native Save dialog."""
+        try:
+            src_path = get_media_asset_path(conv_id, filename)
+        except ValueError as exc:
+            return {"error": str(exc)}
+        if src_path is None:
+            return {"error": "Media file is no longer available on disk.", "missing": True}
+
+        ext = src_path.suffix.lstrip(".").lower()
+        file_types = (f"{ext.upper()} Files (*.{ext})", "All files (*.*)") if ext else ("All files (*.*)",)
+        win = self._get_active_window()
+        if win is None:
+            return {"error": "Native save dialog is unavailable in headless mode."}
+
+        try:
+            dialog_type = getattr(webview, "FileDialog", None)
+            save_mode = dialog_type.SAVE if dialog_type and hasattr(dialog_type, "SAVE") else webview.SAVE_DIALOG
+            save_path = win.create_file_dialog(
+                save_mode,
+                save_filename=src_path.name,
+                file_types=file_types,
+            )
+            if not save_path:
+                return {"cancelled": True}
+            if isinstance(save_path, (list, tuple)):
+                if len(save_path) == 0:
+                    return {"cancelled": True}
+                save_path = save_path[0]
+
+            target_path = Path(str(save_path))
+            if ext and not target_path.suffix:
+                target_path = Path(f"{target_path}.{ext}")
+            shutil.copyfile(src_path, target_path)
+            return {"saved": True, "path": str(target_path)}
+        except Exception as exc:
+            return {"error": f"Failed to save media file: {exc}"}
 
     @_guarded_rpc
     def save_tabs_state(self, tabs_state: Dict[str, Any]) -> Dict[str, Any]:

@@ -302,7 +302,9 @@ def fetch_url(url: Optional[str], max_chars: Any = 20_000) -> Dict[str, Any]:
                                     tail = decomp.flush(_MAX_FETCH_BYTES - decomp_total)
                                     if tail:
                                         raw_chunks.append(tail)
+                                        decomp_total += len(tail)
                                 raw_bytes = b"".join(raw_chunks)[:_MAX_FETCH_BYTES]
+                                total = decomp_total
                             elif content_enc and content_enc != "identity":
                                 return {
                                     "ok": False,

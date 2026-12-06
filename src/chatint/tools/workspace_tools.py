@@ -1,6 +1,7 @@
 """Sandboxed workspace file listing, reading, searching, writing, and editing tools."""
 from __future__ import annotations
 
+import base64
 import difflib
 import fnmatch
 import hashlib
@@ -39,6 +40,7 @@ _MAX_READ_LINES = 250
 _MAX_READ_BYTES = 32 * 1024
 _MAX_SEARCH_FILE_BYTES = 1024 * 1024
 _MAX_WRITE_BYTES = 2 * 1024 * 1024
+_MAX_VIEW_IMAGE_BYTES = 5 * 1024 * 1024
 _MAX_DIFF_CHARS = 8000
 
 
@@ -92,13 +94,13 @@ def _is_blocked_rel_parts(rel_parts: tuple[str, ...] | List[str]) -> bool:
         ):
             return True
     return len(norm_parts) >= 2 and norm_parts[0] == "data" and (
-        norm_parts[1] in ("logs", "conversations", "agents.md", "agents.override.md")
+        norm_parts[1] in ("logs", "conversations", "assets", "agents.md", "agents.override.md")
         or norm_parts[1].startswith("chatint.db")
     )
 
 
-def _get_protected_app_paths() -> tuple[Optional[Path], Optional[Path], Optional[Path]]:
-    """Return resolved ChatInt DB/conversations/logs paths once for fast directory walks."""
+def _get_protected_app_paths() -> tuple[Optional[Path], Optional[Path], Optional[Path], Optional[Path]]:
+    """Return resolved ChatInt DB/conversations/logs/assets paths once for fast directory walks."""
     try:
         from chatint.storage.connection import _get_db_path, get_conversations_dir
 
@@ -106,23 +108,26 @@ def _get_protected_app_paths() -> tuple[Optional[Path], Optional[Path], Optional
         data_dir = db_path.parent
         convs_dir = get_conversations_dir(db_path).resolve()
         logs_dir = (data_dir / "logs").resolve()
-        return data_dir, convs_dir, logs_dir
+        assets_dir = (data_dir / "assets").resolve()
+        return data_dir, convs_dir, logs_dir, assets_dir
     except Exception:
-        return None, None, None
+        return None, None, None, None
 
 
 def _is_protected_app_path(
     resolved: Path,
-    protected: Optional[tuple[Optional[Path], Optional[Path], Optional[Path]]] = None,
+    protected: Optional[tuple[Optional[Path], Optional[Path], Optional[Path], Optional[Path]]] = None,
 ) -> bool:
-    """Block resolved targets inside ChatInt's active DB/conversations/logs directory."""
+    """Block resolved targets inside ChatInt's active DB/conversations/logs/assets directory."""
     try:
-        data_dir, convs_dir, logs_dir = protected if protected is not None else _get_protected_app_paths()
-        if data_dir is None or convs_dir is None or logs_dir is None:
+        data_dir, convs_dir, logs_dir, assets_dir = protected if protected is not None else _get_protected_app_paths()
+        if data_dir is None or convs_dir is None or logs_dir is None or assets_dir is None:
             return False
         if resolved == convs_dir or resolved.is_relative_to(convs_dir):
             return True
         if resolved == logs_dir or resolved.is_relative_to(logs_dir):
+            return True
+        if resolved == assets_dir or resolved.is_relative_to(assets_dir):
             return True
         norm_name = resolved.name.rstrip(". ").lower()
         if resolved.parent == data_dir and (
@@ -295,7 +300,7 @@ def tool_read_file(
     workspace_root: Path,
     path: Optional[str] = "",
     start_line: Any = 1,
-    end_line: Any = 250,
+    end_line: Any = None,
 ) -> Dict[str, Any]:
     """Read a bounded 1-indexed line range from a UTF-8 text file inside the workspace."""
     safe_path = "" if path is None else str(path)
@@ -362,6 +367,75 @@ def tool_read_file(
         "total_lines": total_lines,
         "content": "\n".join(numbered),
         "truncated": actual_end < total_lines or hit_byte_cap,
+    }
+
+
+def _detect_image_mime(raw_bytes: bytes) -> Optional[str]:
+    """Detect supported raster image MIME types via real file magic bytes."""
+    if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw_bytes.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if raw_bytes.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def tool_view_image(
+    workspace_root: Path,
+    path: Optional[str] = "",
+) -> Dict[str, Any]:
+    """Load a validated raster image (PNG/JPEG/GIF/WebP, <= 5 MB) inside the workspace for visual inspection."""
+    safe_path = "" if path is None else str(path)
+    try:
+        root = workspace_root.resolve()
+        target = resolve_workspace_path(root, safe_path)
+    except PermissionError as exc:
+        return {"ok": False, "error": str(exc)}
+
+    if not target.exists() or not target.is_file():
+        return {"ok": False, "error": f"Image not found: {safe_path}"}
+
+    rel = _rel_display(root, target)
+    try:
+        size = target.stat().st_size
+        if size <= 0:
+            return {"ok": False, "error": f"Image file is empty: {rel}"}
+        if size > _MAX_VIEW_IMAGE_BYTES:
+            return {
+                "ok": False,
+                "error": f"Image exceeds {_MAX_VIEW_IMAGE_BYTES // 1_048_576} MB limit ({size / 1_048_576:.1f} MB): {rel}",
+            }
+        raw_bytes = target.read_bytes()
+    except OSError as exc:
+        return {"ok": False, "error": str(exc)}
+
+    mime = _detect_image_mime(raw_bytes)
+    if not mime:
+        head = raw_bytes[:512].lstrip().lower()
+        if target.suffix.lower() == ".svg" or b"<svg" in head:
+            return {
+                "ok": False,
+                "error": f"'{rel}' is an SVG text file; use `read_file` to inspect it instead of `view_image`.",
+            }
+        return {
+            "ok": False,
+            "error": f"Unsupported image format for '{rel}'. Supported formats: PNG, JPEG, GIF, WebP.",
+        }
+
+    return {
+        "ok": True,
+        "path": rel,
+        "mime_type": mime,
+        "size_bytes": len(raw_bytes),
+        "_image_attachment": {
+            "path": rel,
+            "mime_type": mime,
+            "data_base64": base64.b64encode(raw_bytes).decode("ascii"),
+            "size_bytes": len(raw_bytes),
+        },
     }
 
 
@@ -940,6 +1014,23 @@ def register_workspace_tools() -> None:
             requires_workspace=True,
             mutating=False,
             handler=_ws_handler(tool_read_file),
+        )
+    )
+    register_tool(
+        ToolSpec(
+            name="view_image",
+            description="Visually inspect a raster image (PNG, JPEG, GIF, WebP, up to 5 MB) inside the workspace.",
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Relative path to the image file inside workspace."},
+                },
+                "required": ["path"],
+            },
+            category="workspace_read",
+            requires_workspace=True,
+            mutating=False,
+            handler=_ws_handler(tool_view_image),
         )
     )
     register_tool(

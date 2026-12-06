@@ -11,6 +11,7 @@ from chatint.catalog import normalize_agent_mode
 from chatint.client_manager import ClientManager
 from chatint.db import (
     add_message,
+    delete_media_assets,
     get_conv_db_size_bytes,
     get_conversation,
     get_token_stats,
@@ -351,6 +352,7 @@ def stream_chat_completion_impl(
         norm_agent_mode = normalize_agent_mode(agent_mode)
         tool_trace_collector: List[Dict[str, Any]] = []
         timing_stats_collector: Dict[str, int] = {"model_ms": 0}
+        media_collector: List[Dict[str, Any]] = []
 
         stream_kwargs: Dict[str, Any] = {
             "bridge": bridge,
@@ -376,6 +378,8 @@ def stream_chat_completion_impl(
                 stream_kwargs["tool_trace"] = tool_trace_collector
             if has_varkw or "timing_stats" in sig.parameters:
                 stream_kwargs["timing_stats"] = timing_stats_collector
+            if has_varkw or "media_collector" in sig.parameters:
+                stream_kwargs["media_collector"] = media_collector
         except (TypeError, ValueError):
             pass
 
@@ -392,6 +396,8 @@ def stream_chat_completion_impl(
             ) = stream_fn(**stream_kwargs)
         except Exception as e:
             _logger.exception("Unhandled streaming exception on tab=%s conv=%s", tab_id, conversation_id)
+            if media_collector:
+                delete_media_assets(conversation_id, [m["filename"] for m in media_collector if m.get("filename")])
             _emit_error(
                 bridge, tab_id, conversation_id, f"Unexpected streaming error: {e}", stream_id=active_stream_id
             )
@@ -405,7 +411,7 @@ def stream_chat_completion_impl(
         final_thinking_str = "".join(full_thinking).strip()
 
         # Preserve any Round 0 tool-call tokens in token_ledger even when aborted/errored before visible text (NEW-M2)
-        if not final_content_str and not final_thinking_str and not tool_trace_collector:
+        if not final_content_str and not final_thinking_str and not tool_trace_collector and not media_collector:
             if prompt_tokens > 0 or completion_tokens > 0 or cached_tokens > 0:
                 record_token_usage(
                     conversation_id=conversation_id,
@@ -415,7 +421,7 @@ def stream_chat_completion_impl(
                     completion_tokens=completion_tokens,
                     cached_tokens=cached_tokens,
                 )
-                if stream_had_error:
+                if stream_had_error or not abort_event.is_set():
                     _safe_dispatch(
                         bridge,
                         {
@@ -429,6 +435,15 @@ def stream_chat_completion_impl(
                     )
             if stream_had_error:
                 return
+            if not abort_event.is_set():
+                _emit_error(
+                    bridge,
+                    tab_id,
+                    conversation_id,
+                    f"Model '{model_id}' returned no displayable output (it may require a non-chat endpoint or unsupported output mode).",
+                    stream_id=active_stream_id,
+                )
+                return
             # Cleanly notify UI when user aborted before any chunk arrived
             _safe_dispatch(
                 bridge,
@@ -440,7 +455,7 @@ def stream_chat_completion_impl(
                     "message": None,
                     "token_stats": get_token_stats(conversation_id),
                     "db_size_bytes": get_conv_db_size_bytes(conversation_id),
-                    "was_aborted": abort_event.is_set(),
+                    "was_aborted": True,
                 },
             )
             return
@@ -468,8 +483,11 @@ def stream_chat_completion_impl(
             worked_ms=worked_ms,
             provider_name=provider_name,
             tool_trace=tool_trace_collector,
+            media=media_collector,
         )
         if msg_record is None:
+            if media_collector:
+                delete_media_assets(conversation_id, [m["filename"] for m in media_collector if m.get("filename")])
             if get_conversation(conversation_id, include_token_stats=False) is not None:
                 _emit_error(
                     bridge,
@@ -486,13 +504,16 @@ def stream_chat_completion_impl(
             if conv_snapshot and (not conv_snapshot.get("is_auto_named")) and is_default_conversation_title(
                 conv_snapshot.get("title")
             ):
+                # Avoid firing a second media-generation call just to title a media-only response
+                name_prov = "" if (media_collector and not final_content_str) else provider_id
+                name_model = "" if (media_collector and not final_content_str) else model_id
                 auto_naming_fn(
                     bridge,
                     tab_id,
                     conversation_id,
                     user_question,
-                    provider_id,
-                    model_id,
+                    name_prov,
+                    name_model,
                     stream_id=active_stream_id,
                 )
 
