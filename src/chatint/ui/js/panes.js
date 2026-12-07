@@ -40,6 +40,249 @@ export const pendingStreamRenderTabs = new Set();
 let streamRenderRaf = null;
 let streamRenderTimer = null;
 let lastHeavyStreamRenderAt = 0;
+const mediaBlobCache = new Map();
+const mediaFetchInFlight = new Map();
+
+export function revokeMediaAssetUrl(convId, filename) {
+  const cleanId = String(convId || "").trim();
+  const fname = String(filename || "").trim();
+  if (!cleanId || !fname) return;
+  const key = `${cleanId}::${fname}`;
+  const url = mediaBlobCache.get(key);
+  if (url) {
+    try {
+      URL.revokeObjectURL(url);
+    } catch (_) {
+      // Ignore revoke errors
+    }
+    mediaBlobCache.delete(key);
+  }
+}
+
+export function revokeUnusedConvMediaUrls(convId) {
+  const cleanId = String(convId || "").trim();
+  if (!cleanId) return;
+  if (state.tabs.some((t) => t.conversationId === cleanId)) return;
+  const prefix = `${cleanId}::`;
+  for (const [key, url] of Array.from(mediaBlobCache.entries())) {
+    if (key.startsWith(prefix)) {
+      try {
+        URL.revokeObjectURL(url);
+      } catch (_) {
+        // Ignore revoke errors
+      }
+      mediaBlobCache.delete(key);
+    }
+  }
+}
+
+function _fetchMediaBlobUrl(convId, item) {
+  const cleanConv = String(convId || "").trim();
+  const fname = String(item?.filename || "").trim();
+  if (!cleanConv || !fname) return Promise.resolve({ missing: true });
+  const cacheKey = `${cleanConv}::${fname}`;
+  if (mediaBlobCache.has(cacheKey)) {
+    return Promise.resolve({ url: mediaBlobCache.get(cacheKey) });
+  }
+  if (mediaFetchInFlight.has(cacheKey)) {
+    return mediaFetchInFlight.get(cacheKey);
+  }
+  const reqPromise = (async () => {
+    try {
+      const res = await callApi("get_media_asset", cleanConv, fname);
+      if (!res || res.missing) return { missing: true };
+      if (res.error || !res.data_base64) return { error: res.error || "Unable to load media." };
+      // If all tabs displaying this conversation closed/switched while RPC was in flight, do not leak a blob URL
+      if (!state.tabs.some((t) => t.conversationId === cleanConv)) {
+        return { missing: true };
+      }
+      const binStr = atob(res.data_base64);
+      const bytes = new Uint8Array(binStr.length);
+      for (let i = 0; i < binStr.length; i++) {
+        bytes[i] = binStr.charCodeAt(i);
+      }
+      const resolvedMime =
+        item?.mime_type && item.mime_type !== "application/octet-stream"
+          ? item.mime_type
+          : (res.mime_type || "application/octet-stream");
+      const blob = new Blob([bytes], { type: resolvedMime });
+      const url = URL.createObjectURL(blob);
+      const prevUrl = mediaBlobCache.get(cacheKey);
+      if (prevUrl && prevUrl !== url) {
+        try {
+          URL.revokeObjectURL(prevUrl);
+        } catch (_) {
+          // Ignore revoke errors
+        }
+      }
+      mediaBlobCache.set(cacheKey, url);
+      return { url };
+    } catch (err) {
+      return { error: String(err?.message || err) };
+    } finally {
+      mediaFetchInFlight.delete(cacheKey);
+    }
+  })();
+  mediaFetchInFlight.set(cacheKey, reqPromise);
+  return reqPromise;
+}
+
+function _attachMediaSaveHandler(btn, convId, filename, cardEl = null) {
+  if (!btn) return;
+  btn.onclick = async () => {
+    if (btn.disabled) return;
+    btn.disabled = true;
+    const labelSpan = btn.querySelector("span");
+    try {
+      const res = await callApi("save_media_asset", convId, filename);
+      if (res && res.saved) {
+        if (labelSpan) labelSpan.textContent = "Saved";
+        if (btn._saveResetTimer) clearTimeout(btn._saveResetTimer);
+        btn._saveResetTimer = setTimeout(() => {
+          btn._saveResetTimer = null;
+          if (labelSpan && labelSpan.isConnected) labelSpan.textContent = "Save";
+        }, 1800);
+      } else if (res && res.cancelled) {
+        // User cancelled save dialog
+      } else {
+        showNoticeDialog((res && res.error) || "Failed to save media file.");
+      }
+    } catch (err) {
+      showNoticeDialog(`Failed to save media file: ${err?.message || err}`);
+    } finally {
+      if (btn.isConnected && (!cardEl || cardEl.dataset.mediaMissing !== "true")) {
+        btn.disabled = false;
+      }
+    }
+  };
+}
+
+function _syncScrollAfterMediaHydrate(cardEl) {
+  const pane = cardEl?.closest?.(".chat-pane");
+  const container = cardEl?.closest?.(".messages-container");
+  if (!pane || !container) return;
+  const tabId = pane.dataset.tabId;
+  const tab = state.tabs.find((t) => t.id === tabId);
+  const distFromBottom = container.scrollHeight - container.scrollTop - container.clientHeight;
+  if (distFromBottom < 520) {
+    container.scrollTop = container.scrollHeight;
+  }
+  if (tab) updatePaneScrollBottomBtn(pane, tab);
+}
+
+function _buildMediaCardEl(convId, item) {
+  const kind = ["image", "audio", "video", "file"].includes(item?.kind) ? item.kind : "file";
+  const filename = String(item?.filename || "attachment");
+  const mime = String(item?.mime_type || "application/octet-stream");
+  const sizeLabel = formatBytesHuman(Number(item?.size_bytes || 0));
+
+  const card = document.createElement("div");
+  card.className = `msg-media-card msg-media-${kind}-card`;
+  card.dataset.mediaKind = kind;
+  card.dataset.mediaFilename = filename;
+  card.dataset.mediaConvId = String(convId || "");
+
+  if (kind === "file") {
+    card.innerHTML = `
+      <div class="msg-media-file-body">
+        <div class="msg-media-file-icon"><i data-lucide="file-text" style="width: 18px; height: 18px;"></i></div>
+        <div class="msg-media-file-info">
+          <div class="msg-media-filename" title="${escapeHtml(filename)}">${escapeHtml(filename)}</div>
+          <div class="msg-media-meta">${escapeHtml(mime)} · ${escapeHtml(sizeLabel)}</div>
+        </div>
+        <button type="button" class="msg-media-save-btn" title="Save file">
+          <i data-lucide="download" style="width: 12px; height: 12px;"></i>
+          <span>Save</span>
+        </button>
+      </div>
+    `;
+    _attachMediaSaveHandler(card.querySelector(".msg-media-save-btn"), convId, filename, card);
+    renderIcons(card);
+    return card;
+  }
+
+  card.innerHTML = `
+    <div class="msg-media-body">
+      <div class="msg-media-loading">Loading ${escapeHtml(kind)}...</div>
+    </div>
+    <div class="msg-media-footer">
+      <div class="msg-media-meta" title="${escapeHtml(filename)}">${escapeHtml(filename)} · ${escapeHtml(sizeLabel)}</div>
+      <button type="button" class="msg-media-save-btn" title="Save ${escapeHtml(kind)}">
+        <i data-lucide="download" style="width: 12px; height: 12px;"></i>
+        <span>Save</span>
+      </button>
+    </div>
+  `;
+  const saveBtn = card.querySelector(".msg-media-save-btn");
+  _attachMediaSaveHandler(saveBtn, convId, filename, card);
+  renderIcons(card);
+
+  const bodyEl = card.querySelector(".msg-media-body");
+  _fetchMediaBlobUrl(convId, item).then((loaded) => {
+    if (!bodyEl || !bodyEl.isConnected) return;
+    if (!loaded || loaded.missing || loaded.error || !loaded.url) {
+      card.dataset.mediaMissing = "true";
+      const msgText = loaded?.missing
+        ? `Media file unavailable (${filename})`
+        : (loaded?.error || `Unable to load ${filename}`);
+      bodyEl.innerHTML = `<div class="msg-media-missing"><i data-lucide="alert-circle" style="width: 14px; height: 14px;"></i><span>${escapeHtml(msgText)}</span></div>`;
+      if (saveBtn) saveBtn.disabled = true;
+      renderIcons(bodyEl);
+      return;
+    }
+    bodyEl.innerHTML = "";
+    if (kind === "image") {
+      const img = document.createElement("img");
+      img.className = "msg-media-img";
+      img.src = loaded.url;
+      img.alt = item.label || filename;
+      img.loading = "lazy";
+      img.addEventListener("load", () => _syncScrollAfterMediaHydrate(card), { once: true });
+      bodyEl.appendChild(img);
+    } else if (kind === "audio") {
+      const audio = document.createElement("audio");
+      audio.className = "msg-media-audio";
+      audio.controls = true;
+      audio.preload = "metadata";
+      audio.src = loaded.url;
+      bodyEl.appendChild(audio);
+    } else if (kind === "video") {
+      const video = document.createElement("video");
+      video.className = "msg-media-video";
+      video.controls = true;
+      video.preload = "metadata";
+      video.src = loaded.url;
+      video.addEventListener("loadedmetadata", () => _syncScrollAfterMediaHydrate(card), { once: true });
+      bodyEl.appendChild(video);
+    }
+    _syncScrollAfterMediaHydrate(card);
+  });
+
+  return card;
+}
+
+export function renderMessageMedia(containerEl, convId, mediaList) {
+  if (!containerEl) return;
+  const items = Array.isArray(mediaList) ? mediaList.filter((m) => m && m.filename) : [];
+  if (items.length === 0) {
+    containerEl.style.display = "none";
+    containerEl.innerHTML = "";
+    return;
+  }
+  containerEl.style.display = "flex";
+  containerEl.innerHTML = "";
+  for (const item of items) {
+    containerEl.appendChild(_buildMediaCardEl(convId, item));
+  }
+}
+
+export function appendLiveMediaItem(tab, item) {
+  if (!tab || !item || !item.filename) return;
+  const slot = document.getElementById(`live-media-${tab.id}`);
+  if (!slot) return;
+  slot.style.display = "flex";
+  slot.appendChild(_buildMediaCardEl(tab.conversationId, item));
+}
 
 export function disconnectPaneResizeObservers(root = el.panesContainer) {
   if (!root) return;
@@ -120,7 +363,8 @@ export function clearWelcomeAndStaleBanners(messagesContainer) {
         parentRow.dataset.msgId ||
         parentRow.querySelector(".assistant-markdown-content")?.textContent?.trim() ||
         parentRow.querySelector(".thinking-body")?.textContent?.trim() ||
-        parentRow.querySelector(".tool-timeline-accordion")
+        parentRow.querySelector(".tool-timeline-accordion") ||
+        parentRow.querySelector(".msg-media-card")
       );
       if (!hasBody || parentRow.children.length === 0) {
         parentRow.remove();
@@ -139,6 +383,9 @@ function removeDownstreamSiblings(anchorRow, preserveLiveId = null, removeAnchor
       preserveStreamId && cursor.dataset && cursor.dataset.streamId === preserveStreamId
     );
     if (!isLiveNode && !isCurrentStreamNode) {
+      cursor.querySelectorAll?.(".msg-media-card[data-media-filename]").forEach((mc) => {
+        revokeMediaAssetUrl(mc.dataset.mediaConvId, mc.dataset.mediaFilename);
+      });
       cursor.remove();
     }
     cursor = next;
@@ -278,8 +525,12 @@ export async function closeTab(tabId, { skipConfirm = false } = {}) {
       callApi("delete_conversation", closedTab.conversationId, !hasDraftWork).catch(() => {});
     }
 
+    const closedConvId = closedTab.conversationId;
     state.tabs.splice(index, 1);
     state.splitTabIds = state.splitTabIds.filter((id) => id !== tabId);
+    if (closedConvId) {
+      revokeUnusedConvMediaUrls(closedConvId);
+    }
 
     if (state.tabs.length === 0) {
       await createNewTab();
@@ -1441,6 +1692,7 @@ export function createLiveStreamingRow(tab) {
     <div class="live-tool-timeline-slot" id="live-tool-timeline-${tab.id}" style="display: none;"></div>
     <div class="live-approval-slot" id="live-approval-slot-${tab.id}" style="display: none;"></div>
     <div class="assistant-markdown-content" id="live-content-${tab.id}"></div>
+    <div class="msg-media-list" id="live-media-${tab.id}" style="display: none;"></div>
   `;
 
   if (hasThinking) {
@@ -1476,6 +1728,12 @@ export function createLiveStreamingRow(tab) {
   } else {
     tab._lastRenderedContentLen = 0;
     tab._committedStreamLen = 0;
+  }
+  if (Array.isArray(tab.streamingMedia) && tab.streamingMedia.length > 0) {
+    const mediaSlot = liveRow.querySelector(`#live-media-${tab.id}`);
+    if (mediaSlot) {
+      renderMessageMedia(mediaSlot, tab.conversationId, tab.streamingMedia);
+    }
   }
 
   return liveRow;
@@ -1513,14 +1771,23 @@ export function applyLiveStreamRender(tabOrId) {
         pulse.className = "thinking-pulse";
         leftBox.insertBefore(pulse, leftBox.firstChild);
       }
-    } else if (!tab.isStreaming || (tab.streamingContent && tab.streamingContent.trim().length > 0)) {
+    } else if (
+      !tab.isStreaming ||
+      (tab.streamingContent && tab.streamingContent.trim().length > 0) ||
+      (Array.isArray(tab.streamingMedia) && tab.streamingMedia.length > 0) ||
+      tab.hasAutoCollapsedThinking
+    ) {
       const pulse = thinkAcc.querySelector(".thinking-pulse");
       if (pulse) pulse.remove();
       const titleSpan = thinkAcc.querySelector(".thinking-title-left span");
       if (titleSpan) {
         titleSpan.textContent = tab.isStreaming ? "Thought Process (Complete)" : "Thought Process";
       }
-      if (tab.streamingContent && tab.streamingContent.trim().length > 0 && !tab.hasAutoCollapsedThinking) {
+      const hasVisibleOutput = Boolean(
+        (tab.streamingContent && tab.streamingContent.trim().length > 0) ||
+        (Array.isArray(tab.streamingMedia) && tab.streamingMedia.length > 0)
+      );
+      if (hasVisibleOutput && !tab.hasAutoCollapsedThinking) {
         tab.hasAutoCollapsedThinking = true;
         if (!userToggledThink) thinkAcc.classList.add("collapsed");
       } else if (tab.hasAutoCollapsedThinking && !userToggledThink) {
@@ -1958,7 +2225,9 @@ export async function populatePaneContent(pane, tab) {
     }
     if (!conv || conv.error) {
       if (!conv) {
+        const missingId = tab.conversationId;
         tab.conversationId = null;
+        if (missingId) revokeUnusedConvMediaUrls(missingId);
         persistTabsState();
       }
       renderWelcomePlaceholder();
@@ -2090,6 +2359,9 @@ export function createMessageElement(tab, msg, pane) {
       ? ""
       : ` data-provider-id="${escapeHtml(rawProvId)}" data-provider-name="${escapeHtml(rawProvName)}"`;
 
+    const hasMedia = Array.isArray(msg.media) && msg.media.length > 0;
+    const hasTextContent = Boolean((msg.content || "").trim());
+
     row.innerHTML = `
       ${workedMetaHtml}
       <div class="assistant-header-badge">
@@ -2099,12 +2371,17 @@ export function createMessageElement(tab, msg, pane) {
       </div>
       ${thinkingHtml}
       ${traceHtml}
-      <div class="assistant-markdown-content">${renderMarkdownWithEnhancements(msg.content)}</div>
+      <div class="assistant-markdown-content"${!hasTextContent && hasMedia ? ' style="display: none;"' : ""}>${renderMarkdownWithEnhancements(msg.content)}</div>
+      ${hasMedia ? '<div class="msg-media-list"></div>' : ""}
       <div class="assistant-actions">
-        <button type="button" class="assistant-action-btn copy-msg-btn" title="Copy response">
-          <i data-lucide="copy" style="width: 11px; height: 11px;"></i>
-          <span>Copy</span>
-        </button>
+        ${
+          hasTextContent || !hasMedia
+            ? `<button type="button" class="assistant-action-btn copy-msg-btn" title="Copy response">
+                <i data-lucide="copy" style="width: 11px; height: 11px;"></i>
+                <span>Copy</span>
+              </button>`
+            : ""
+        }
         ${
           !isSystemMsg
             ? `<button type="button" class="assistant-action-btn regen-msg-btn" title="Regenerate from here">
@@ -2116,7 +2393,15 @@ export function createMessageElement(tab, msg, pane) {
       </div>
     `;
 
-    row.querySelector(".copy-msg-btn").onclick = () => copyText(msg.content, row.querySelector(".copy-msg-btn"));
+    if (hasMedia) {
+      const mediaSlot = row.querySelector(".msg-media-list");
+      renderMessageMedia(mediaSlot, msg.conversation_id || tab.conversationId, msg.media);
+    }
+
+    const copyBtn = row.querySelector(".copy-msg-btn");
+    if (copyBtn) {
+      copyBtn.onclick = () => copyText(msg.content || "", copyBtn);
+    }
     const regenBtn = row.querySelector(".regen-msg-btn");
     if (regenBtn) {
       regenBtn.onclick = async () => {

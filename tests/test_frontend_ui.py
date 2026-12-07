@@ -1110,6 +1110,10 @@ window.__stage2ReversalCalls = [];
 window.__stage2RenameCalls = [];
 window.__stage2GlobalAgentsMd = "Initial global rule";
 window.__stage2SavedAgentsMd = [];
+window.__stage2CspViolations = [];
+document.addEventListener("securitypolicyviolation", (e) => {
+  window.__stage2CspViolations.push(`${e.violatedDirective}:${e.blockedURI}`);
+});
 const __stage2Factory = new Function("fn", "return function() { return fn.apply(this, arguments); };");
 window.pywebview = {
   api: {
@@ -1143,6 +1147,7 @@ window.pywebview = {
           default_agent_mode: "manual",
           max_chat_size_mb: "50",
           max_total_chats_size_mb: "2048",
+          max_chat_assets_size_mb: "100",
         },
         conversations: [
           {
@@ -1199,6 +1204,28 @@ window.pywebview = {
       window.__stage2DeletedIds = window.__stage2DeletedIds || [];
       window.__stage2DeletedIds.push(convId);
       return { ok: true, data: { success: true, deleted: true }, error: null };
+    }),
+    get_media_asset: __stage2Factory(async (convId, filename) => {
+      if (String(filename).includes("missing")) {
+        return { ok: true, error: null, data: { missing: true, filename } };
+      }
+      // 1x1 valid PNG / tiny bytes
+      return {
+        ok: true,
+        error: null,
+        data: {
+          ok: true,
+          filename,
+          mime_type: filename.endsWith(".png") ? "image/png" : filename.endsWith(".wav") ? "audio/wav" : "video/mp4",
+          size_bytes: 67,
+          data_base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=",
+        },
+      };
+    }),
+    save_media_asset: __stage2Factory(async (convId, filename) => {
+      window.__stage2SavedMedia = window.__stage2SavedMedia || [];
+      window.__stage2SavedMedia.push({ convId, filename });
+      return { ok: true, error: null, data: { saved: true, path: `C:\\Downloads\\${filename}` } };
     }),
     get_conversation: __stage2Factory(async (convId) => ({
       ok: true,
@@ -1490,12 +1517,14 @@ async function run() {
     document.getElementById("global-settings-btn").click();
     await wait(60);
     const maxChatSel = document.getElementById("setting-max-chat-size-mb");
+    const maxAssetsSel = document.getElementById("setting-max-chat-assets-mb");
     const maxTotalSel = document.getElementById("setting-max-total-chats-mb");
     const summaryEl = document.getElementById("storage-usage-summary-val");
     const listEl = document.getElementById("storage-large-chats-list");
-    assert(maxChatSel && maxTotalSel && summaryEl && listEl, "Missing Storage & Quotas UI controls");
+    assert(maxChatSel && maxAssetsSel && maxTotalSel && summaryEl && listEl, "Missing Storage & Quotas UI controls");
     assert(summaryEl.textContent.includes("2 chats"), `Unexpected storage summary text: ${summaryEl.textContent}`);
     assert(Array.from(maxChatSel.options).some((o) => o.value === "0" && o.textContent.includes("No limit")), "Missing No limit option on per-chat select");
+    assert(Array.from(maxAssetsSel.options).some((o) => o.value === "100" && o.textContent.includes("100 MB")), "Missing 100 MB default option on per-chat assets select");
     assert(Array.from(maxTotalSel.options).some((o) => o.value === "0" && o.textContent.includes("No limit")), "Missing No limit option on total select");
     assert(listEl.querySelectorAll(".storage-chat-row").length === 2, "Expected 2 rows in Manage Large Chats");
 
@@ -1512,14 +1541,88 @@ async function run() {
 
     maxChatSel.value = "0";
     maxChatSel.dispatchEvent(new Event("change"));
+    maxAssetsSel.value = "250";
+    maxAssetsSel.dispatchEvent(new Event("change"));
     maxTotalSel.value = "5120";
     maxTotalSel.dispatchEvent(new Event("change"));
     document.getElementById("save-settings-btn").click();
     await wait(50);
     assert(window.ChatInt.state.settings.max_chat_size_mb === "0", "Saved max_chat_size_mb should become 0 (No limit)");
+    assert(window.ChatInt.state.settings.max_chat_assets_size_mb === "250", "Saved max_chat_assets_size_mb should become 250");
     assert(window.ChatInt.state.settings.max_total_chats_size_mb === "5120", "Saved max_total_chats_size_mb should become 5120");
     const liveBanner = document.getElementById(`quota-banner-${tab.id}`);
     assert(liveBanner && liveBanner.style.display === "none", "Quota banner must hide once switched to No limit");
+  });
+
+  await test("inline_media_cards_live_chunk_and_csp", async () => {
+    const tab = window.ChatInt.state.tabs.find((t) => t.id === window.ChatInt.state.activeTabId);
+    tab.conversationId = "conv_s2_large";
+    const { onStreamEvent } = window.ChatInt;
+    onStreamEvent({
+      type: "start",
+      tab_id: tab.id,
+      conversation_id: "conv_s2_large",
+      stream_id: "s2_media_stream",
+      provider_id: "gemini",
+      model_id: "gemini-2.5-flash-image",
+      thinking_level: "none",
+    });
+    const imgItem = { id: "img_1", filename: "img_1.png", mime_type: "image/png", kind: "image", size_bytes: 67, label: "Cat" };
+    const audItem = { id: "aud_1", filename: "aud_1.wav", mime_type: "audio/wav", kind: "audio", size_bytes: 67, label: "" };
+    const vidItem = { id: "vid_1", filename: "vid_1.mp4", mime_type: "video/mp4", kind: "video", size_bytes: 67, label: "" };
+    const pdfItem = { id: "file_1", filename: "file_1.pdf", mime_type: "application/pdf", kind: "file", size_bytes: 2048, label: "" };
+    const missItem = { id: "img_miss", filename: "img_missing.png", mime_type: "image/png", kind: "image", size_bytes: 67, label: "" };
+
+    onStreamEvent({
+      type: "media_chunk",
+      tab_id: tab.id,
+      conversation_id: "conv_s2_large",
+      stream_id: "s2_media_stream",
+      media: imgItem,
+    });
+    await wait(50);
+    assert(Boolean(document.querySelector(`#live-media-${tab.id} img.msg-media-img`)), "Live media_chunk must render <img>");
+
+    onStreamEvent({
+      type: "done",
+      tab_id: tab.id,
+      conversation_id: "conv_s2_large",
+      stream_id: "s2_media_stream",
+      message: {
+        id: "msg_media_1",
+        conversation_id: "conv_s2_large",
+        role: "assistant",
+        content: "",
+        provider_id: "gemini",
+        model_id: "gemini-2.5-flash-image",
+        thinking_level: "none",
+        media: [imgItem, audItem, vidItem, pdfItem, missItem],
+      },
+      token_stats: null,
+      db_size_bytes: 1024,
+      was_aborted: false,
+    });
+    await wait(80);
+
+    const row = document.querySelector('[data-msg-id="msg_media_1"]');
+    assert(Boolean(row), "Final media message row must exist");
+    assert(Boolean(row.querySelector("img.msg-media-img")), "Must render inline <img>");
+    assert(Boolean(row.querySelector("audio.msg-media-audio[controls]")), "Must render <audio controls>");
+    assert(Boolean(row.querySelector("video.msg-media-video[controls]")), "Must render <video controls>");
+    assert(Boolean(row.querySelector(".msg-media-file-card")), "Must render downloadable file card for PDF");
+    assert(Boolean(row.querySelector(".msg-media-missing")), "Must render unavailable placeholder for missing asset");
+
+    const pdfSaveBtn = row.querySelector('.msg-media-file-card .msg-media-save-btn');
+    assert(Boolean(pdfSaveBtn), "PDF card must have Save button");
+    pdfSaveBtn.click();
+    await wait(40);
+    assert(
+      (window.__stage2SavedMedia || []).some((x) => x.filename === "file_1.pdf"),
+      "Clicking Save must invoke save_media_asset RPC"
+    );
+    const cspList = Array.isArray(window.__stage2CspViolations) ? window.__stage2CspViolations : [];
+    assert(cspList.length === 0, `CSP violations on media cards: ${cspList.join(", ")}`);
+    assert(row.querySelectorAll("i[data-lucide]").length === 0, "Zero unrendered lucide icons allowed in media cards");
   });
 
   await test("file_reversal_modal_edit_regen_and_search_clear", async () => {
@@ -1911,7 +2014,7 @@ run().catch(async (err) => {
         if "boot_error" in received_payload:
             self.fail(f"Stage 2 UI test runner boot error:\n{received_payload['boot_error']}")
         results = received_payload.get("results", [])
-        self.assertEqual(len(results), 7, f"Expected 7 Stage 2 UI tests, got {results}")
+        self.assertEqual(len(results), 8, f"Expected 8 Stage 2 UI tests, got {results}")
         failures = [r for r in results if not r.get("ok")]
         if failures:
             self.fail("\n\n".join(f"[{f['name']}]\n{f.get('error')}" for f in failures))

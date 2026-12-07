@@ -4522,6 +4522,643 @@ Gradient descent minimizes the loss function step by step.
             self.assertIn("DEEP_PRIORITY_RULE", scoped)
             self.assertIn(os.path.normcase(str((ag_root / "a" / "b").resolve())), loaded)
 
+    def test_media_assets_non_chat_safety_and_view_image(self):
+        import base64
+        import sqlite3
+        import types
+        from chatint.bridge import DesktopBridge
+        from chatint.db import (
+            CONV_SCHEMA_VERSION,
+            add_message,
+            create_conversation,
+            delete_conversation,
+            duplicate_conversation,
+            get_app_settings,
+            get_conv_assets_dir,
+            get_conv_assets_size_bytes,
+            get_conv_db_path,
+            get_conv_db_size_bytes,
+            get_conversation,
+            get_media_asset_path,
+            init_conv_db,
+            read_media_asset_bytes,
+            rewind_conversation_to_message,
+            save_app_settings,
+            save_media_asset,
+        )
+        from chatint.providers.anthropic_adapter import _stream_anthropic
+        from chatint.providers.base import _run_registered_tool_call
+        from chatint.providers.gemini_adapter import _stream_gemini
+        from chatint.providers.openai_adapter import _stream_openai
+        from chatint.services.stream_coordinator import stream_chat_completion_impl
+        from chatint.storage.media_store import MAX_MEDIA_ASSET_BYTES, classify_mime_type
+        from chatint.tools.workspace_tools import tool_view_image
+
+        png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+        jpg_bytes = b"\xff\xd8\xff\xe0" + b"\x00" * 24
+        gif_bytes = b"GIF89a" + b"\x00" * 24
+        webp_bytes = b"RIFF\x18\x00\x00\x00WEBP" + b"\x00" * 16
+
+        # 1. media_store: MIME classification, PCM->WAV wrapping, traversal & size caps
+        self.assertEqual(classify_mime_type("image/png"), ("image/png", "image", "png"))
+        self.assertEqual(classify_mime_type("image/svg+xml"), ("image/svg+xml", "file", "svg"))
+        self.assertEqual(classify_mime_type("video/mp4"), ("video/mp4", "video", "mp4"))
+        self.assertEqual(classify_mime_type("application/pdf"), ("application/pdf", "file", "pdf"))
+        self.assertEqual(classify_mime_type("application/x-unknown-bin")[1], "file")
+
+        conv = create_conversation("Media Test")
+        cid = conv["id"]
+        img_meta = save_media_asset(cid, png_bytes, "image/png")
+        self.assertEqual(img_meta["kind"], "image")
+        self.assertEqual(read_media_asset_bytes(cid, img_meta["filename"]), png_bytes)
+
+        pcm_meta = save_media_asset(cid, b"\x00\x01" * 100, "audio/pcm;rate=24000;channels=1")
+        self.assertEqual(pcm_meta["kind"], "audio")
+        self.assertEqual(pcm_meta["mime_type"], "audio/wav")
+        wav_bytes = read_media_asset_bytes(cid, pcm_meta["filename"])
+        self.assertTrue(wav_bytes.startswith(b"RIFF") and wav_bytes[8:12] == b"WAVE")
+
+        with self.assertRaises(ValueError):
+            read_media_asset_bytes(cid, "../escape.png")
+        with self.assertRaises(ValueError):
+            save_media_asset("../evil", png_bytes, "image/png")
+        with self.assertRaises(ValueError):
+            save_media_asset(cid, b"x" * (MAX_MEDIA_ASSET_BYTES + 1), "application/octet-stream")
+
+        # 2. Independent max_chat_assets_size_mb setting & DB size isolation
+        cfg = get_app_settings()
+        self.assertEqual(cfg.get("max_chat_assets_size_mb"), "100")
+        save_app_settings({"max_chat_assets_size_mb": "250"})
+        self.assertEqual(get_app_settings()["max_chat_assets_size_mb"], "250")
+        with self.assertRaises(ValueError):
+            save_app_settings({"max_chat_assets_size_mb": "-5"})
+        save_app_settings({"max_chat_assets_size_mb": "100"})
+
+        db_size_before = get_conv_db_size_bytes(cid)
+        big_asset = save_media_asset(cid, b"A" * 100_000, "application/pdf")
+        self.assertEqual(get_conv_db_size_bytes(cid), db_size_before)
+        self.assertGreaterEqual(get_conv_assets_size_bytes(cid), 100_000)
+
+        # 3. v2 -> v3 conv DB migration adds media_json
+        legacy_cid = "legacy_v2_conv"
+        legacy_db = get_conv_db_path(legacy_cid)
+        legacy_db.parent.mkdir(parents=True, exist_ok=True)
+        lconn = sqlite3.connect(legacy_db)
+        try:
+            lconn.execute("CREATE TABLE conv_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            lconn.execute(
+                "CREATE TABLE messages (id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, role TEXT NOT NULL, "
+                "content TEXT NOT NULL, thinking_content TEXT NOT NULL DEFAULT '', provider_id TEXT NOT NULL DEFAULT '', "
+                "provider_name TEXT NOT NULL DEFAULT '', model_id TEXT NOT NULL DEFAULT '', thinking_level TEXT NOT NULL DEFAULT 'none', "
+                "prompt_tokens INTEGER NOT NULL DEFAULT 0, completion_tokens INTEGER NOT NULL DEFAULT 0, cached_tokens INTEGER NOT NULL DEFAULT 0, "
+                "duration_ms INTEGER NOT NULL DEFAULT 0, worked_ms INTEGER NOT NULL DEFAULT 0, tool_trace_json TEXT NOT NULL DEFAULT '[]', created_at REAL NOT NULL)"
+            )
+            lconn.execute("CREATE TABLE token_ledger (id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id TEXT NOT NULL, created_at REAL NOT NULL)")
+            lconn.execute("CREATE TABLE file_undo_ops (id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id TEXT NOT NULL, message_id TEXT NOT NULL, created_at REAL NOT NULL)")
+            lconn.execute("PRAGMA user_version = 2")
+            lconn.commit()
+        finally:
+            lconn.close()
+        init_conv_db(legacy_cid)
+        lconn2 = sqlite3.connect(legacy_db)
+        try:
+            cols = {r[1] for r in lconn2.execute("PRAGMA table_info(messages)").fetchall()}
+            self.assertIn("media_json", cols)
+            self.assertEqual(lconn2.execute("PRAGMA user_version").fetchone()[0], CONV_SCHEMA_VERSION)
+        finally:
+            lconn2.close()
+
+        # 4. Media-only reply counts as non-empty, rewind deletes only rewound assets, branch copies, delete removes folder
+        u1 = add_message(cid, "user", "Draw a cat")
+        a1 = add_message(cid, "assistant", "", media=[img_meta])
+        u2 = add_message(cid, "user", "Now a PDF")
+        a2 = add_message(cid, "assistant", "", media=[big_asset])
+        self.assertFalse(delete_conversation(cid, only_if_empty=True))
+
+        # Branch copies assets to new conversation
+        branched = duplicate_conversation(cid)
+        self.assertIsNotNone(branched)
+        bcid = branched["id"]
+        self.assertEqual(read_media_asset_bytes(bcid, img_meta["filename"]), png_bytes)
+        self.assertIsNotNone(get_media_asset_path(bcid, big_asset["filename"]))
+
+        # Rewind a2 removes big_asset from cid but preserves img_meta on cid and big_asset on branch
+        rew = rewind_conversation_to_message(cid, a2["id"], include_self=True, revert_files=False)
+        self.assertTrue(rew["ok"])
+        self.assertIsNone(get_media_asset_path(cid, big_asset["filename"]))
+        self.assertIsNotNone(get_media_asset_path(cid, img_meta["filename"]))
+        self.assertIsNotNone(get_media_asset_path(bcid, big_asset["filename"]))
+
+        # Delete removes asset folder
+        self.assertTrue(delete_conversation(bcid))
+        self.assertFalse(get_conv_assets_dir(bcid).exists())
+
+        # 5. Bridge RPCs (get_media_asset, save_media_asset) & _build_context_messages
+        bridge = DesktopBridge()
+        got = bridge.get_media_asset(cid, img_meta["filename"])
+        self.assertTrue(got.get("ok"))
+        self.assertEqual(base64.b64decode(got["data_base64"]), png_bytes)
+        self.assertTrue(bridge.get_media_asset(cid, "img_missing1234.png").get("missing"))
+        self.assertIn("error", bridge.get_media_asset(cid, "../escape.png"))
+
+        with tempfile.TemporaryDirectory() as save_dir:
+            save_target = Path(save_dir) / "saved_cat.png"
+            mock_win = MagicMock()
+            mock_win.create_file_dialog.return_value = str(save_target)
+            with patch.object(bridge, "_get_active_window", return_value=mock_win):
+                s_res = bridge.save_media_asset(cid, img_meta["filename"])
+            self.assertTrue(s_res.get("saved"), s_res)
+            self.assertEqual(save_target.read_bytes(), png_bytes)
+        self.assertIn("error", bridge.save_media_asset(cid, img_meta["filename"]))
+
+        ctx_msgs = DesktopBridge._build_context_messages(get_conversation(cid))
+        asst_ctx = [m["content"] for m in ctx_msgs if m["role"] == "assistant"]
+        self.assertTrue(any("[Generated media:" in c and img_meta["filename"] in c for c in asst_ctx))
+        self.assertFalse(any("iVBOR" in c for c in asst_ctx))
+
+        # 6. Stream coordinator: empty non-aborted stream emits explicit error (never silent done)
+        empty_conv = create_conversation("Empty Stream Test")
+        empty_events = []
+
+        class _CapBridge:
+            def push_event(self, ev):
+                empty_events.append(ev)
+
+        def _empty_streamer(**kwargs):
+            return [], [], 10, 0, 0, False, "none"
+
+        stream_chat_completion_impl(
+            _CapBridge(),
+            "t_empty",
+            empty_conv["id"],
+            [{"role": "user", "content": "hi"}],
+            "openai",
+            "whisper-1",
+            sdk_streamers={"openai": _empty_streamer},
+            auto_naming_fn=lambda *a, **kw: None,
+        )
+        self.assertTrue(any(e.get("type") == "error" and "no displayable output" in e.get("error", "") for e in empty_events), empty_events)
+        self.assertFalse(any(e.get("type") == "done" for e in empty_events))
+
+        # 7. Gemini inline_data capture + offline auto-naming + fail-fast non-chat 400
+        g_conv = create_conversation("New Chat")
+        g_events = []
+        naming_calls = []
+
+        class _GBridge:
+            def push_event(self, ev):
+                g_events.append(ev)
+
+        g_chunk = types.SimpleNamespace(
+            usage_metadata=types.SimpleNamespace(prompt_token_count=5, candidates_token_count=12, thoughts_token_count=0, cached_content_token_count=0),
+            candidates=[
+                types.SimpleNamespace(
+                    content=types.SimpleNamespace(
+                        parts=[
+                            types.SimpleNamespace(
+                                function_call=None,
+                                text=None,
+                                inline_data=types.SimpleNamespace(mime_type="image/png", data=png_bytes),
+                            )
+                        ]
+                    )
+                )
+            ],
+        )
+        fake_g_client = MagicMock()
+        fake_g_client.models.generate_content_stream.return_value = iter([g_chunk])
+        with patch("chatint.providers.gemini_adapter.ClientManager.get_gemini_client", return_value=(fake_g_client, None)):
+            stream_chat_completion_impl(
+                _GBridge(),
+                "t_gem",
+                g_conv["id"],
+                [{"role": "user", "content": "Generate a sunset"}],
+                "gemini",
+                "gemini-2.5-flash-image",
+                sdk_streamers={"gemini": _stream_gemini},
+                auto_naming_fn=lambda *a, **kw: naming_calls.append((a, kw)),
+            )
+        media_evs = [e for e in g_events if e.get("type") == "media_chunk"]
+        self.assertEqual(len(media_evs), 1)
+        self.assertEqual(media_evs[0]["media"]["kind"], "image")
+        self.assertEqual(len(naming_calls), 1)
+        # Media-only reply uses offline naming (empty provider_id/model_id)
+        self.assertEqual(naming_calls[0][0][4], "")
+        self.assertEqual(naming_calls[0][0][5], "")
+        g_saved = get_conversation(g_conv["id"])
+        self.assertEqual(len(g_saved["messages"][0]["media"]), 1)
+
+        # Gemini fail-fast on non-chat 400
+        non_chat_err = Exception("400 INVALID_ARGUMENT: Model is not supported for generateContent")
+        non_chat_err.code = 400
+        fake_g_bad = MagicMock()
+        fake_g_bad.models.generate_content_stream.side_effect = non_chat_err
+        with patch("chatint.providers.gemini_adapter.ClientManager.get_gemini_client", return_value=(fake_g_bad, None)):
+            _stream_gemini(
+                _GBridge(), "t_gbad", g_conv["id"], [{"role": "user", "content": "hi"}],
+                "gemini", "imagen-3", "high", "m1", threading.Event(), "hi",
+            )
+        self.assertEqual(fake_g_bad.models.generate_content_stream.call_count, 1)
+
+        # 8. OpenAI delta.audio + delta.images capture + per-chat asset limit enforcement
+        oa_conv = create_conversation("OpenAI Media")
+        oa_events = []
+
+        class _OBridge:
+            def push_event(self, ev):
+                oa_events.append(ev)
+
+        png_uri = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
+        pcm_b64 = base64.b64encode(b"\x01\x02" * 40).decode("ascii")
+        oa_chunks = [
+            types.SimpleNamespace(
+                usage=None,
+                choices=[types.SimpleNamespace(delta=types.SimpleNamespace(
+                    content=None,
+                    reasoning_content=None,
+                    tool_calls=None,
+                    images=[{"image_url": {"url": png_uri}}],
+                    audio={"data": pcm_b64, "transcript": "Hello audio"},
+                ))],
+            )
+        ]
+        fake_oa_client = MagicMock()
+        fake_oa_client.chat.completions.create.return_value = iter(oa_chunks)
+        oa_media: List[Dict[str, Any]] = []
+        with patch("chatint.providers.openai_adapter.ClientManager.get_client", return_value=(fake_oa_client, None)):
+            fc, _ft, _pi, _co, _ca, had_err, _tl = _stream_openai(
+                _OBridge(), "t_oa", oa_conv["id"], [{"role": "user", "content": "hi"}],
+                "openai", "gpt-4o-audio-preview", "none", "m_oa", threading.Event(), "hi",
+                media_collector=oa_media,
+            )
+        self.assertFalse(had_err)
+        self.assertEqual("".join(fc), "Hello audio")
+        self.assertEqual({m["kind"] for m in oa_media}, {"image", "audio"})
+
+        # Enforce max_chat_assets_size_mb limit
+        save_app_settings({"max_chat_assets_size_mb": "0.0001"})
+        try:
+            lim_events = []
+
+            class _LimBridge:
+                def push_event(self, ev):
+                    lim_events.append(ev)
+
+            fake_oa_lim = MagicMock()
+            fake_oa_lim.chat.completions.create.return_value = iter([
+                types.SimpleNamespace(
+                    usage=None,
+                    choices=[types.SimpleNamespace(delta=types.SimpleNamespace(
+                        content=None, reasoning_content=None, tool_calls=None,
+                        images=[{"image_url": {"url": "data:image/png;base64," + base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"Z" * 512).decode("ascii")}}],
+                    ))],
+                )
+            ])
+            lim_media: List[Dict[str, Any]] = []
+            with patch("chatint.providers.openai_adapter.ClientManager.get_client", return_value=(fake_oa_lim, None)):
+                _fc, _ft, _pi, _co, _ca, lim_err, _tl = _stream_openai(
+                    _LimBridge(), "t_lim", oa_conv["id"], [{"role": "user", "content": "hi"}],
+                    "openai", "gpt-image", "none", "m_lim", threading.Event(), "hi",
+                    media_collector=lim_media,
+                )
+            self.assertTrue(lim_err)
+            self.assertEqual(lim_media, [])
+            self.assertTrue(any("Max Assets Per Chat" in e.get("error", "") for e in lim_events if e.get("type") == "error"))
+        finally:
+            save_app_settings({"max_chat_assets_size_mb": "100"})
+
+        # 9. view_image(path) tool validation + trace hygiene + Anthropic/Gemini/OpenAI forwarding
+        with tempfile.TemporaryDirectory() as ws_dir:
+            ws = Path(ws_dir)
+            (ws / "pic.png").write_bytes(png_bytes)
+            (ws / "pic.jpg").write_bytes(jpg_bytes)
+            (ws / "pic.gif").write_bytes(gif_bytes)
+            (ws / "pic.webp").write_bytes(webp_bytes)
+            (ws / "spoof.png").write_text("not actually a png", encoding="utf-8")
+            (ws / "vector.svg").write_text("<svg></svg>", encoding="utf-8")
+            (ws / "notes.txt").write_text("hello", encoding="utf-8")
+
+            for fn, expected_mime in (("pic.png", "image/png"), ("pic.jpg", "image/jpeg"), ("pic.gif", "image/gif"), ("pic.webp", "image/webp")):
+                vres = tool_view_image(ws, fn)
+                self.assertTrue(vres["ok"], vres)
+                self.assertEqual(vres["mime_type"], expected_mime)
+                self.assertIn("_image_attachment", vres)
+
+            self.assertFalse(tool_view_image(ws, "spoof.png")["ok"])
+            svg_res = tool_view_image(ws, "vector.svg")
+            self.assertFalse(svg_res["ok"])
+            self.assertIn("read_file", svg_res["error"])
+            self.assertFalse(tool_view_image(ws, "../escape.png")["ok"])
+
+            # Trace hygiene: _image_attachment must never leak into tool_trace
+            trace_acc: List[Dict[str, Any]] = []
+            tr_res = _run_registered_tool_call(
+                _GBridge(), "t_vi", cid, "view_image", {"path": "pic.png"},
+                threading.Event(), workspace_dir=str(ws), agent_enabled=True, tool_trace=trace_acc,
+            )
+            self.assertTrue(tr_res["ok"])
+            self.assertEqual(len(trace_acc), 1)
+            self.assertNotIn("iVBOR", json.dumps(trace_acc))
+
+            # OpenAI parallel tool call forwarding: all role='tool' precede trailing role='user' image_url
+            oa_captured_msgs = []
+            oa_call_idx = [0]
+
+            def _oa_create_side_effect(**kw):
+                oa_captured_msgs.append(json.loads(json.dumps(kw["messages"])))
+                oa_call_idx[0] += 1
+                if oa_call_idx[0] == 1:
+                    return iter([
+                        types.SimpleNamespace(
+                            usage=None,
+                            choices=[types.SimpleNamespace(delta=types.SimpleNamespace(
+                                content=None,
+                                reasoning_content=None,
+                                tool_calls=[
+                                    types.SimpleNamespace(index=0, id="tc_1", function=types.SimpleNamespace(name="view_image", arguments='{"path":"pic.png"}')),
+                                    types.SimpleNamespace(index=1, id="tc_2", function=types.SimpleNamespace(name="read_file", arguments='{"path":"notes.txt"}')),
+                                ],
+                            ))],
+                        )
+                    ])
+                return iter([
+                    types.SimpleNamespace(
+                        usage=None,
+                        choices=[types.SimpleNamespace(delta=types.SimpleNamespace(content="It is a PNG.", reasoning_content=None, tool_calls=None))],
+                    )
+                ])
+
+            fake_oa_vi = MagicMock()
+            fake_oa_vi.chat.completions.create.side_effect = _oa_create_side_effect
+            with patch("chatint.providers.openai_adapter.ClientManager.get_client", return_value=(fake_oa_vi, None)):
+                fc_vi, *_ = _stream_openai(
+                    _OBridge(), "t_oavi", cid, [{"role": "user", "content": "Inspect pic.png and notes.txt"}],
+                    "openai", "gpt-4o", "none", "m_oavi", threading.Event(), "Inspect",
+                    agent_enabled=True, workspace_dir=str(ws), agent_mode="auto",
+                )
+            self.assertEqual("".join(fc_vi), "It is a PNG.")
+            self.assertEqual(len(oa_captured_msgs), 2)
+            round2_msgs = oa_captured_msgs[1]
+            # Assistant tool_calls -> tool tc_1 -> tool tc_2 -> user image_url
+            self.assertEqual([m["role"] for m in round2_msgs[-4:]], ["assistant", "tool", "tool", "user"])
+            self.assertNotIn("_image_attachment", round2_msgs[-3]["content"])
+            self.assertEqual(round2_msgs[-1]["content"][1]["type"], "image_url")
+            self.assertTrue(round2_msgs[-1]["content"][1]["image_url"]["url"].startswith("data:image/png;base64,"))
+
+            # Anthropic multipart tool_result forwarding
+            ant_captured = []
+            ant_idx = [0]
+
+            def _ant_create_side_effect(**kw):
+                ant_captured.append(json.loads(json.dumps(kw["messages"])))
+                ant_idx[0] += 1
+                if ant_idx[0] == 1:
+                    return iter([
+                        types.SimpleNamespace(type="content_block_start", index=0, content_block=types.SimpleNamespace(type="tool_use", id="tu_1", name="view_image", input={})),
+                        types.SimpleNamespace(type="content_block_delta", index=0, delta=types.SimpleNamespace(type="input_json_delta", partial_json='{"path":"pic.png"}')),
+                    ])
+                return iter([
+                    types.SimpleNamespace(type="content_block_start", index=0, content_block=types.SimpleNamespace(type="text", text="")),
+                    types.SimpleNamespace(type="content_block_delta", index=0, delta=types.SimpleNamespace(type="text_delta", text="Looks good.")),
+                ])
+
+            fake_ant = MagicMock()
+            fake_ant.messages.create.side_effect = _ant_create_side_effect
+            with patch("chatint.providers.anthropic_adapter.ClientManager.get_anthropic_client", return_value=(fake_ant, None)):
+                fc_ant, *_ = _stream_anthropic(
+                    _OBridge(), "t_antvi", cid, [{"role": "user", "content": "Inspect pic.png"}],
+                    "anthropic", "claude-sonnet-4-20250514", "none", "m_antvi", threading.Event(), "Inspect",
+                    agent_enabled=True, workspace_dir=str(ws), agent_mode="auto",
+                )
+            self.assertEqual("".join(fc_ant), "Looks good.")
+            ant_tool_res = ant_captured[1][-1]["content"][0]
+            self.assertEqual(ant_tool_res["type"], "tool_result")
+            self.assertIsInstance(ant_tool_res["content"], list)
+            self.assertEqual(ant_tool_res["content"][1]["type"], "image")
+            self.assertEqual(ant_tool_res["content"][1]["source"]["media_type"], "image/png")
+
+            # Gemini 3 FunctionResponsePart multimodal forwarding + Gemini 2.5 user-turn Part.from_bytes fallback
+            for g_model, expect_fr_parts in (("gemini-3-pro-preview", True), ("gemini-2.5-pro", False)):
+                gem_captured = []
+                gem_idx = [0]
+
+                def _gem_stream_side_effect(**kw):
+                    gem_captured.append(list(kw["contents"]))
+                    gem_idx[0] += 1
+                    if gem_idx[0] == 1:
+                        return iter([
+                            types.SimpleNamespace(
+                                usage_metadata=None,
+                                candidates=[types.SimpleNamespace(content=types.SimpleNamespace(parts=[
+                                    types.SimpleNamespace(function_call=types.SimpleNamespace(id="gfc_1", name="view_image", args={"path": "pic.png"}), text=None, inline_data=None)
+                                ]))],
+                            )
+                        ])
+                    return iter([
+                        types.SimpleNamespace(
+                            usage_metadata=None,
+                            candidates=[types.SimpleNamespace(content=types.SimpleNamespace(parts=[
+                                types.SimpleNamespace(function_call=None, text=f"{g_model} sees the PNG.", inline_data=None)
+                            ]))],
+                        )
+                    ])
+
+                fake_gem_vi = MagicMock()
+                fake_gem_vi.models.generate_content_stream.side_effect = _gem_stream_side_effect
+                with patch("chatint.providers.gemini_adapter.ClientManager.get_gemini_client", return_value=(fake_gem_vi, None)):
+                    fc_gvi, *_ = _stream_gemini(
+                        _GBridge(), "t_gvi", cid, [{"role": "user", "content": "Inspect pic.png"}],
+                        "gemini", g_model, "none", "m_gvi", threading.Event(), "Inspect",
+                        agent_enabled=True, workspace_dir=str(ws), agent_mode="auto",
+                    )
+                self.assertEqual("".join(fc_gvi), f"{g_model} sees the PNG.")
+                if expect_fr_parts:
+                    fr_part = gem_captured[1][-1].parts[0].function_response
+                    self.assertEqual(fr_part.name, "view_image")
+                    self.assertNotIn("_image_attachment", fr_part.response)
+                    self.assertEqual(len(fr_part.parts), 1)
+                    self.assertEqual(fr_part.parts[0].inline_data.mime_type, "image/png")
+                    self.assertEqual(fr_part.parts[0].inline_data.data, png_bytes)
+                else:
+                    fr_part = gem_captured[1][-2].parts[0].function_response
+                    self.assertFalse(fr_part.parts)
+                    trailing_user_parts = gem_captured[1][-1].parts
+                    self.assertEqual(trailing_user_parts[1].inline_data.mime_type, "image/png")
+                    self.assertEqual(trailing_user_parts[1].inline_data.data, png_bytes)
+
+    def test_bug_audit_v061_regression_fixes(self):
+        import base64
+        import gzip
+        import sqlite3
+        import types
+        from chatint.db import (
+            CONV_SCHEMA_VERSION,
+            add_message,
+            create_conversation,
+            get_conv_assets_dir,
+            get_conv_db_path,
+            get_conversation,
+            guess_asset_mime,
+            open_conv_db,
+            read_media_asset_bytes,
+            rewind_conversation_to_message,
+            save_media_asset,
+        )
+        from chatint.providers.base import _emit_media_asset
+        from chatint.providers.gemini_adapter import _stream_gemini
+        from chatint.providers.openai_adapter import _detect_audio_mime, _parse_base64_data_uri, _stream_openai
+        from chatint.services.import_export import format_conversation_markdown, parse_chat_file_content
+        from chatint.services.stream_coordinator import stream_chat_completion_impl
+        from chatint.storage.connection import _is_corruption_error
+        from chatint.storage.conversations_repo import _parse_media_list
+        from chatint.tools.command_tools import validate_workspace_command
+        from chatint.tools.web_tools import fetch_url
+        from chatint.tools.workspace_tools import resolve_workspace_path, tool_read_file
+
+        # 1. open_conv_db auto-upgrades pre-existing v2 conv DBs so add_message & rewind work
+        v2_conv = create_conversation("Legacy V2 Upgrade")
+        v2_cid = v2_conv["id"]
+        v2_db = get_conv_db_path(v2_cid)
+        v2_db.unlink(missing_ok=True)
+        c0 = sqlite3.connect(v2_db)
+        try:
+            c0.execute("CREATE TABLE conv_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            c0.execute(
+                "CREATE TABLE messages (id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, role TEXT NOT NULL, "
+                "content TEXT NOT NULL, thinking_content TEXT NOT NULL DEFAULT '', provider_id TEXT NOT NULL DEFAULT '', "
+                "provider_name TEXT NOT NULL DEFAULT '', model_id TEXT NOT NULL DEFAULT '', thinking_level TEXT NOT NULL DEFAULT 'none', "
+                "prompt_tokens INTEGER NOT NULL DEFAULT 0, completion_tokens INTEGER NOT NULL DEFAULT 0, cached_tokens INTEGER NOT NULL DEFAULT 0, "
+                "duration_ms INTEGER NOT NULL DEFAULT 0, worked_ms INTEGER NOT NULL DEFAULT 0, tool_trace_json TEXT NOT NULL DEFAULT '[]', created_at REAL NOT NULL)"
+            )
+            c0.execute("CREATE TABLE token_ledger (id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id TEXT NOT NULL, created_at REAL NOT NULL)")
+            c0.execute("CREATE TABLE file_undo_ops (id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id TEXT NOT NULL, message_id TEXT NOT NULL, created_at REAL NOT NULL)")
+            c0.execute("PRAGMA user_version = 2")
+            c0.commit()
+        finally:
+            c0.close()
+        m_v2 = add_message(v2_cid, "user", "Works after upgrade")
+        self.assertIsNotNone(m_v2)
+        rew_v2 = rewind_conversation_to_message(v2_cid, m_v2["id"], include_self=True, revert_files=False)
+        self.assertTrue(rew_v2["ok"], rew_v2)
+        with open_conv_db(v2_cid) as upgraded_conn:
+            self.assertEqual(upgraded_conn.execute("PRAGMA user_version").fetchone()[0], CONV_SCHEMA_VERSION)
+
+        # 2. _is_corruption_error recognizes PRAGMA quick_check(1) failures
+        self.assertTrue(_is_corruption_error(sqlite3.DatabaseError("Database failed quick_check: Rowid 5 out of order")))
+        self.assertTrue(_is_corruption_error(sqlite3.DatabaseError("Conversation DB failed quick_check: Page 4 is never used")))
+
+        # 3. data/assets/ blocked by workspace sandbox & command validator
+        with tempfile.TemporaryDirectory() as ws_dir:
+            ws = Path(ws_dir)
+            (ws / "data" / "assets" / "c1").mkdir(parents=True)
+            (ws / "data" / "assets" / "c1" / "img_1.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            with self.assertRaises(PermissionError):
+                resolve_workspace_path(ws, "data/assets/c1/img_1.png")
+            self.assertIsNotNone(validate_workspace_command(r"type data\assets\c1\img_1.png", ws, ws))
+            # tool_read_file default end_line=None paginates start_line > 250
+            (ws / "big.txt").write_text("\n".join(f"line {i}" for i in range(1, 351)), encoding="utf-8")
+            rf = tool_read_file(ws, "big.txt", start_line=300)
+            self.assertTrue(rf["ok"])
+            self.assertEqual(rf["start_line"], 300)
+            self.assertEqual(rf["end_line"], 350)
+
+        # 4. web_tools.fetch_url handles gzip responses without UnboundLocalError
+        gz_payload = gzip.compress(b"<html><title>GZ</title><body><p>Hello Gzip</p></body></html>")
+        gz_resp = MagicMock()
+        gz_resp.status_code = 200
+        gz_resp.headers = {"content-type": "text/html; charset=utf-8", "content-encoding": "gzip"}
+        gz_resp.encoding = "utf-8"
+        gz_resp.iter_raw.return_value = [gz_payload]
+        gz_cm = MagicMock()
+        gz_cm.__enter__.return_value = gz_resp
+        gz_client = MagicMock()
+        gz_client.stream.return_value = gz_cm
+        gz_client_cm = MagicMock()
+        gz_client_cm.__enter__.return_value = gz_client
+        with (
+            patch("chatint.tools.web_tools.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]),
+            patch("chatint.tools.web_tools.httpx.Client", return_value=gz_client_cm),
+        ):
+            gz_res = fetch_url("https://public.example/gz")
+        self.assertTrue(gz_res["ok"], gz_res)
+        self.assertIn("Hello Gzip", gz_res["content"])
+
+        # 5. OpenAI multi-chunk padded Base64 audio decodes intact + parameterized data URI + _detect_audio_mime
+        raw_c1 = b"\x01\x02\x03\x04"  # 4 bytes -> '==' padded
+        raw_c2 = b"\x05\x06"          # 2 bytes -> '=' padded
+        oa_cid = create_conversation("OA Audio Chunks")["id"]
+        oa_chunks = [
+            types.SimpleNamespace(usage=None, choices=[types.SimpleNamespace(delta=types.SimpleNamespace(content=None, reasoning_content=None, tool_calls=None, audio={"data": base64.b64encode(raw_c1).decode(), "format": "pcm16"}))]),
+            types.SimpleNamespace(usage=None, choices=[types.SimpleNamespace(delta=types.SimpleNamespace(content=None, reasoning_content=None, tool_calls=None, audio={"data": base64.b64encode(raw_c2).decode(), "format": "pcm16"}))]),
+        ]
+        fake_oa = MagicMock()
+        fake_oa.chat.completions.create.return_value = iter(oa_chunks)
+        oa_media: List[Dict[str, Any]] = []
+
+        class _NoopB:
+            def push_event(self, ev):
+                pass
+
+        with patch("chatint.providers.openai_adapter.ClientManager.get_client", return_value=(fake_oa, None)):
+            _stream_openai(_NoopB(), "t1", oa_cid, [{"role": "user", "content": "hi"}], "openai", "gpt-4o-audio-preview", "none", "m1", threading.Event(), "hi", media_collector=oa_media)
+        self.assertEqual(len(oa_media), 1)
+        saved_wav = read_media_asset_bytes(oa_cid, oa_media[0]["filename"])
+        self.assertTrue(saved_wav.startswith(b"RIFF") and saved_wav[44:] == raw_c1 + raw_c2)
+        self.assertIsNotNone(_parse_base64_data_uri("data:audio/pcm;rate=24000;base64," + base64.b64encode(b"\x01\x02").decode()))
+        self.assertEqual(_detect_audio_mime(b"\xff\xfb\x00\x00\x01\x00", "pcm16"), "audio/pcm")
+        self.assertEqual(_detect_audio_mime(b"\x00\x00\x00\x20ftypM4A ", "m4a"), "audio/mp4")
+
+        # 6. Gemini thought=True inline_data ignored + streamed PCM buffered into 1 WAV
+        g_cid = create_conversation("Gemini PCM & Thought")["id"]
+        g_chunks = [
+            types.SimpleNamespace(usage_metadata=None, candidates=[types.SimpleNamespace(content=types.SimpleNamespace(parts=[
+                types.SimpleNamespace(thought=True, function_call=None, text="thinking...", inline_data=types.SimpleNamespace(mime_type="image/png", data=b"\x89PNG\r\n\x1a\nDRAFT")),
+                types.SimpleNamespace(thought=False, function_call=None, text=None, inline_data=types.SimpleNamespace(mime_type="audio/pcm;rate=24000", data=b"\x10\x20")),
+            ]))]),
+            types.SimpleNamespace(usage_metadata=None, candidates=[types.SimpleNamespace(content=types.SimpleNamespace(parts=[
+                types.SimpleNamespace(thought=False, function_call=None, text=None, inline_data=types.SimpleNamespace(mime_type="audio/pcm;rate=24000", data=b"\x30\x40")),
+            ]))]),
+        ]
+        fake_g = MagicMock()
+        fake_g.models.generate_content_stream.return_value = iter(g_chunks)
+        g_media: List[Dict[str, Any]] = []
+        with patch("chatint.providers.gemini_adapter.ClientManager.get_gemini_client", return_value=(fake_g, None)):
+            _stream_gemini(_NoopB(), "t2", g_cid, [{"role": "user", "content": "hi"}], "gemini", "gemini-2.5-flash", "none", "m2", threading.Event(), "hi", media_collector=g_media)
+        self.assertEqual(len(g_media), 1)
+        self.assertEqual(g_media[0]["kind"], "audio")
+        self.assertEqual(read_media_asset_bytes(g_cid, g_media[0]["filename"])[44:], b"\x10\x20\x30\x40")
+
+        # 7. Odd-byte PCM alignment + canonical guess_asset_mime + safe _parse_media_list
+        odd_meta = save_media_asset(g_cid, b"\x01\x02\x03", "audio/pcm;rate=24000;channels=1")
+        odd_wav = read_media_asset_bytes(g_cid, odd_meta["filename"])
+        self.assertEqual(len(odd_wav), 48)  # 44 header + 4 aligned bytes
+        self.assertEqual(guess_asset_mime("aud_abc123.webm"), "audio/webm")
+        parsed_bad_sz = _parse_media_list([{"filename": "img_1.png", "size_bytes": "12 KB"}])
+        self.assertEqual(parsed_bad_sz[0]["size_bytes"], 0)
+
+        # 8. Markdown export/import roundtrip preserves media without mutating content
+        md_conv = {
+            "title": "MD Media Roundtrip",
+            "messages": [{"role": "assistant", "content": "Here is your cat.", "media": [odd_meta]}],
+        }
+        md_text = format_conversation_markdown(md_conv)
+        md_parsed = parse_chat_file_content(md_text, "test.md")
+        self.assertEqual(md_parsed["messages"][0]["content"], "Here is your cat.")
+        self.assertEqual(len(md_parsed["messages"][0]["media"]), 1)
+
+        # 9. Unhandled stream_fn exception cleans up already-emitted media_collector files
+        err_cid = create_conversation("Orphan Cleanup")["id"]
+
+        def _failing_streamer(bridge, tab_id, conversation_id, media_collector=None, **kw):
+            _emit_media_asset(bridge, tab_id, conversation_id, b"\x89PNG\r\n\x1a\n1234", "image/png", media_collector)
+            raise RuntimeError("post-media boom")
+
+        stream_chat_completion_impl(
+            _NoopB(), "t_boom", err_cid, [{"role": "user", "content": "hi"}],
+            "openai", "gpt-4o", sdk_streamers={"openai": _failing_streamer}, auto_naming_fn=lambda *a, **kw: None,
+        )
+        self.assertFalse(get_conv_assets_dir(err_cid).exists())
+
 
 if __name__ == "__main__":
     unittest.main()

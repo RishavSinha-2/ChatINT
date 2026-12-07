@@ -10,6 +10,7 @@ import {
   pendingStreamRenderTabs,
   renderActivePanes,
   renderTabs,
+  revokeUnusedConvMediaUrls,
   switchActiveTab,
 } from "./panes.js";
 import {
@@ -142,12 +143,16 @@ export function renderConversationsList() {
                   .catch(() => {});
               }
             }
+            const prevConvId = activeTab.conversationId;
             pendingStreamRenderTabs.delete(activeTab.id);
             activeTab._streamGen = (activeTab._streamGen || 0) + 1;
             activeTab._pendingZeroAssistantOnAbort = false;
             activeTab.activeStreamId = null;
             activeTab.lastStreamError = null;
             activeTab.conversationId = conv.id;
+            if (prevConvId && prevConvId !== conv.id) {
+              revokeUnusedConvMediaUrls(prevConvId);
+            }
             activeTab.title = conv.title;
             activeTab.systemPrompt = conv.system_prompt || "";
             activeTab.maxContextMessages = conv.max_context_messages || 30;
@@ -234,6 +239,7 @@ export async function deleteConversationById(convId, convTitle = "this chat") {
       resetTabStreamBuffers(t);
     }
   });
+  revokeUnusedConvMediaUrls(convId);
   persistTabsState();
   renderConversationsList();
   renderTabs();

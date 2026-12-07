@@ -162,6 +162,7 @@ export const state = {
     default_agent_mode: "manual",
     max_chat_size_mb: "50",
     max_total_chats_size_mb: "2048",
+    max_chat_assets_size_mb: "100",
   },
   conversations: [],
   recentlyDeletedConvIds: new Set(),
@@ -370,6 +371,7 @@ export function resetTabStreamBuffers(tab) {
   tab._pendingErrorMessage = null;
   tab.activeToolStatus = null;
   tab.toolSteps = [];
+  tab.streamingMedia = [];
   tab.pendingApproval = null;
 }
 
@@ -443,6 +445,7 @@ export function createTabObject(overrides = {}) {
     lastStreamError: null,
     streamingContent: "",
     streamingThinking: "",
+    streamingMedia: [],
     hasAutoCollapsedThinking: false,
     isActivelyThinking: false,
     tokenStats: null,

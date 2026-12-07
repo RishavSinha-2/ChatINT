@@ -4,6 +4,7 @@
 
 import { persistTabsState } from "./api.js";
 import {
+  appendLiveMediaItem,
   appendStreamErrorBanner,
   applyLiveStreamRender,
   clearWelcomeAndStaleBanners,
@@ -162,8 +163,10 @@ export function onStreamEvent(event) {
       }
     }
     if (event.message && event.conversation_id) {
-      const targetTab = state.tabs.find((t) => t.id === event.tab_id) ||
-        state.tabs.find((t) => t.conversationId === event.conversation_id);
+      const targetTab =
+        state.tabs.find(
+          (t) => t.id === event.tab_id && (!t.conversationId || t.conversationId === event.conversation_id)
+        ) || state.tabs.find((t) => t.conversationId === event.conversation_id);
       if (targetTab) {
         targetTab.hasUnansweredPrompt = false;
         if (!state.recentlyDeletedConvIds.has(event.conversation_id) &&
@@ -361,6 +364,24 @@ export function onStreamEvent(event) {
     if (pane && messagesContainer) {
       scheduleStreamRender(tab.id);
     }
+  } else if (event.type === "media_chunk") {
+    if (event.media && typeof event.media === "object") {
+      if (!Array.isArray(tab.streamingMedia)) tab.streamingMedia = [];
+      tab.streamingMedia.push(event.media);
+      tab.isActivelyThinking = false;
+      if (tab.streamingThinking && !tab.hasAutoCollapsedThinking) {
+        tab.hasAutoCollapsedThinking = true;
+      }
+      if (pane && messagesContainer) {
+        const wasNearBottom = isPaneNearBottom(messagesContainer);
+        appendLiveMediaItem(tab, event.media);
+        scheduleStreamRender(tab.id);
+        if (wasNearBottom) {
+          messagesContainer.scrollTop = messagesContainer.scrollHeight;
+        }
+        uiHooks.updatePaneScrollBottomBtn?.(pane, tab);
+      }
+    }
   } else if (event.type === "done") {
     pendingStreamRenderTabs.delete(tab.id);
     tab._streamGen = (tab._streamGen || 0) + 1;
@@ -508,6 +529,7 @@ export function onStreamEvent(event) {
         tab.streamingThinking ||
         tab.streamingContent ||
         (Array.isArray(tab.toolSteps) && tab.toolSteps.length > 0) ||
+        (Array.isArray(tab.streamingMedia) && tab.streamingMedia.length > 0) ||
         pendingPartialMsg
       );
       if (targetRow && !hasAnyOutput) {

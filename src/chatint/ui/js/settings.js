@@ -52,6 +52,16 @@ const MAX_TOTAL_STORAGE_PRESETS = [
   { value: "0", label: "No limit" },
 ];
 
+const MAX_CHAT_ASSETS_SIZE_PRESETS = [
+  { value: "25", label: "25 MB" },
+  { value: "50", label: "50 MB" },
+  { value: "100", label: "100 MB (Default)" },
+  { value: "250", label: "250 MB" },
+  { value: "500", label: "500 MB" },
+  { value: "1024", label: "1 GB" },
+  { value: "0", label: "No limit" },
+];
+
 function normalizeQuotaSelectValue(rawVal, fallback = "0") {
   const s = String(rawVal ?? "").trim();
   if (!s) return fallback;
@@ -526,6 +536,12 @@ export function renderSettingsContent(options = {}) {
             </select>
           </div>
           <div class="storage-quota-field">
+            <label class="settings-sublabel" for="setting-max-chat-assets-mb">Max Assets Per Chat</label>
+            <select class="settings-input" id="setting-max-chat-assets-mb">
+              ${buildQuotaOptionsHtml(MAX_CHAT_ASSETS_SIZE_PRESETS, buf.settings.max_chat_assets_size_mb, "100")}
+            </select>
+          </div>
+          <div class="storage-quota-field">
             <label class="settings-sublabel" for="setting-max-total-chats-mb">Max Total Chats Storage</label>
             <select class="settings-input" id="setting-max-total-chats-mb">
               ${buildQuotaOptionsHtml(MAX_TOTAL_STORAGE_PRESETS, buf.settings.max_total_chats_size_mb, "2048")}
@@ -651,6 +667,12 @@ export function renderSettingsContent(options = {}) {
     if (maxChatSel) {
       maxChatSel.onchange = () => {
         buf.settings.max_chat_size_mb = normalizeQuotaSelectValue(maxChatSel.value, "50");
+      };
+    }
+    const maxAssetsSel = document.getElementById("setting-max-chat-assets-mb");
+    if (maxAssetsSel) {
+      maxAssetsSel.onchange = () => {
+        buf.settings.max_chat_assets_size_mb = normalizeQuotaSelectValue(maxAssetsSel.value, "100");
       };
     }
     const maxTotalSel = document.getElementById("setting-max-total-chats-mb");
@@ -1396,6 +1418,11 @@ export function saveGeneralTabInputs() {
       buf.settings.max_chat_size_mb = normalizeQuotaSelectValue(maxChatSel.value, "50");
     }
 
+    const maxAssetsSel = document.getElementById("setting-max-chat-assets-mb");
+    if (maxAssetsSel) {
+      buf.settings.max_chat_assets_size_mb = normalizeQuotaSelectValue(maxAssetsSel.value, "100");
+    }
+
     const maxTotalSel = document.getElementById("setting-max-total-chats-mb");
     if (maxTotalSel) {
       buf.settings.max_total_chats_size_mb = normalizeQuotaSelectValue(maxTotalSel.value, "2048");
@@ -1519,7 +1546,7 @@ export async function saveSettingsFromModal() {
         delete p.clear_api_key;
       });
     }
-    state.settings = buf.settings;
+    state.settings = { ...buf.settings };
     if (res && Array.isArray(res.web_search_models)) {
       state.webSearchModels = normalizeWebSearchModelsClient(res.web_search_models);
     } else {
@@ -1528,16 +1555,19 @@ export async function saveSettingsFromModal() {
     state.activeProviderId = buf.activeProviderId;
     state.masterSettingsTab = buf.masterSettingsTab;
 
+    let agentsMdSaveErr = null;
     if (buf.globalAgentsMd && buf.globalAgentsMd.dirty && window.pywebview?.api?.save_global_agents_md) {
       const agRes = await callApi("save_global_agents_md", buf.globalAgentsMd.content);
       if (agRes && agRes.error) {
-        showNoticeDialog(agRes.error);
-        return;
+        agentsMdSaveErr = agRes.error;
+      } else {
+        buf.globalAgentsMd.dirty = false;
       }
-      buf.globalAgentsMd.dirty = false;
     }
 
-    closeSettingsModal(true);
+    if (!agentsMdSaveErr) {
+      closeSettingsModal(true);
+    }
 
     const statsPromises = [];
     for (const tab of state.tabs) {
@@ -1579,6 +1609,9 @@ export async function saveSettingsFromModal() {
         tagEl.textContent = resolveProviderDisplayName(pid, fallback).toUpperCase();
       });
       forEachOpenPane((paneEl, t) => renderTokenStats(paneEl, t.id, t.tokenStats || null));
+    }
+    if (agentsMdSaveErr) {
+      showNoticeDialog(agentsMdSaveErr);
     }
   } catch (err) {
     showNoticeDialog(`Failed to save settings: ${err?.message || err}`);
